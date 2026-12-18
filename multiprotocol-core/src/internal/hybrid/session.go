@@ -52,6 +52,12 @@ type Flow struct {
 	Target string
 }
 
+type Message struct {
+	Flow    *Flow
+	FlowID  uint64
+	Payload []byte
+}
+
 func tokenBytes(token string) ([]byte, error) {
 	if len(token) < 16 || len(token) > 4096 {
 		return nil, errors.New("hybrid token must contain 16..4096 bytes")
@@ -258,14 +264,29 @@ func (s *Session) Close() error {
 	return err
 }
 
-// Send sends one UDP payload as one QUIC DATAGRAM. Oversized payloads must be
-// routed through the XTCPMUX fallback by the caller; this package never fragments.
+// Send preserves one UDP payload as one message. Small packets use QUIC
+// DATAGRAM; larger UDP payloads use a dedicated reliable QUIC stream so they
+// are not fragmented at the application layer or silently truncated.
 func (s *Session) Send(flowID uint64, payload []byte) error {
-	if flowID == 0 {
-		return errors.New("invalid hybrid flow ID")
+	if flowID == 0 || len(payload) == 0 || len(payload) > 65507 {
+		return errors.New("invalid hybrid UDP datagram")
 	}
-	if len(payload) == 0 || len(payload) > MaxDatagramPayload {
-		return errors.New("hybrid UDP payload exceeds the safe datagram limit")
+	if len(payload) > MaxDatagramPayload {
+		ctx, cancel := context.WithTimeout(s.conn.Context(), 10*time.Second)
+		defer cancel()
+		stream, err := s.conn.OpenStreamSync(ctx)
+		if err != nil {
+			return err
+		}
+		defer stream.Close()
+		header := make([]byte, 16)
+		copy(header[:4], "BHD1")
+		binary.BigEndian.PutUint64(header[4:12], flowID)
+		binary.BigEndian.PutUint32(header[12:16], uint32(len(payload)))
+		if err = writeAll(stream, header); err != nil {
+			return err
+		}
+		return writeAll(stream, payload)
 	}
 	frame := make([]byte, 8+len(payload))
 	binary.BigEndian.PutUint64(frame[:8], flowID)
@@ -316,35 +337,71 @@ func (s *Session) OpenFlow(ctx context.Context, id uint64, target string) error 
 	return writeAll(stream, frame)
 }
 
-// AcceptFlow receives a reliable flow-open command from the authenticated peer.
-func (s *Session) AcceptFlow(ctx context.Context) (Flow, error) {
+// AcceptMessage receives a flow-open command or one oversized UDP payload
+// from a dedicated QUIC stream. Every large datagram has its own stream, so a
+// lost or blocked large payload cannot stall unrelated QUIC datagrams.
+func (s *Session) AcceptMessage(ctx context.Context) (Message, error) {
 	stream, err := s.conn.AcceptStream(ctx)
 	if err != nil {
-		return Flow{}, err
+		return Message{}, err
 	}
 	defer stream.Close()
 	_ = stream.SetDeadline(time.Now().Add(10 * time.Second))
-	header := make([]byte, 14)
-	if _, err = io.ReadFull(stream, header); err != nil {
+	var magic [4]byte
+	if _, err = io.ReadFull(stream, magic[:]); err != nil {
+		return Message{}, err
+	}
+	switch string(magic[:]) {
+	case flowMagic:
+		header := make([]byte, 10)
+		if _, err = io.ReadFull(stream, header); err != nil {
+			return Message{}, err
+		}
+		id := binary.BigEndian.Uint64(header[:8])
+		n := int(binary.BigEndian.Uint16(header[8:10]))
+		if id == 0 || n < 1 || n > maxTargetLength {
+			return Message{}, errors.New("invalid hybrid flow control fields")
+		}
+		target := make([]byte, n)
+		if _, err = io.ReadFull(stream, target); err != nil {
+			return Message{}, err
+		}
+		value := string(target)
+		if !validTarget(value) {
+			return Message{}, errors.New("invalid hybrid UDP target")
+		}
+		return Message{Flow: &Flow{ID: id, Target: value}}, nil
+	case "BHD1":
+		header := make([]byte, 12)
+		if _, err = io.ReadFull(stream, header); err != nil {
+			return Message{}, err
+		}
+		id := binary.BigEndian.Uint64(header[:8])
+		n := int(binary.BigEndian.Uint32(header[8:12]))
+		if id == 0 || n <= MaxDatagramPayload || n > 65507 {
+			return Message{}, errors.New("invalid large hybrid datagram fields")
+		}
+		payload := make([]byte, n)
+		if _, err = io.ReadFull(stream, payload); err != nil {
+			return Message{}, err
+		}
+		return Message{FlowID: id, Payload: payload}, nil
+	default:
+		return Message{}, errors.New("unknown hybrid control message")
+	}
+}
+
+// AcceptFlow is retained for small external integrations that only expect flow
+// setup. The core uses AcceptMessage to also receive large datagram fallbacks.
+func (s *Session) AcceptFlow(ctx context.Context) (Flow, error) {
+	message, err := s.AcceptMessage(ctx)
+	if err != nil {
 		return Flow{}, err
 	}
-	if string(header[:4]) != flowMagic {
-		return Flow{}, errors.New("invalid hybrid flow control frame")
+	if message.Flow == nil {
+		return Flow{}, errors.New("unexpected hybrid datagram control message")
 	}
-	id := binary.BigEndian.Uint64(header[4:12])
-	n := int(binary.BigEndian.Uint16(header[12:14]))
-	if id == 0 || n < 1 || n > maxTargetLength {
-		return Flow{}, errors.New("invalid hybrid flow control fields")
-	}
-	target := make([]byte, n)
-	if _, err = io.ReadFull(stream, target); err != nil {
-		return Flow{}, err
-	}
-	value := string(target)
-	if !validTarget(value) {
-		return Flow{}, errors.New("invalid hybrid UDP target")
-	}
-	return Flow{ID: id, Target: value}, nil
+	return *message.Flow, nil
 }
 
 func validTarget(value string) bool {
