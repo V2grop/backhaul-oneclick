@@ -6,6 +6,8 @@ on:
       - codex/multiprotocol-core-xwsmux-xtcpmux
     paths:
       - 'multiprotocol-core/**'
+      - 'install.sh'
+      - 'install-local.sh'
       - '.github/workflows/multiprotocol-core.yml'
   pull_request:
     paths:
@@ -16,6 +18,16 @@ permissions:
   contents: read
 
 jobs:
+  installer-syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate installer Bash syntax
+        run: |
+          bash -n install.sh
+          bash -n install-local.sh
+      - name: Verify installer launches upstream manager menu
+        run: grep -F 'exec /usr/local/bin/backhaul-manager menu' install-local.sh
   go-tests:
     runs-on: ubuntu-latest
     steps:
