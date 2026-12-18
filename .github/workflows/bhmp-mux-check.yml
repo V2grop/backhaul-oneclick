@@ -21,11 +21,12 @@ jobs:
           curl -fsSL --retry 2 "$base/backhaul-linux-amd64" -o backhaul-linux-amd64
           grep -E '^[0-9a-fA-F]{64} [ *]backhaul-linux-amd64$' sums | sha256sum -c -
           chmod 700 backhaul-linux-amd64
-          ulimit -n 131072
+          ulimit -Sn "$(ulimit -Hn)"
+          echo "FD limit: $(ulimit -Sn)"
           python3 -I tests/mux_loopback.py ./backhaul-linux-amd64
-          if [ "$(awk '/MemAvailable/ {print $2}' /proc/meminfo)" -gt 7200000 ]; then
+          if [ "$(ulimit -Sn)" -ge 61000 ] && [ "$(awk '/MemAvailable/ {print $2}' /proc/meminfo)" -gt 7200000 ]; then
             cpu_pair=$(python3 -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')
             taskset -c "$cpu_pair" python3 -I tests/mux_loopback.py ./backhaul-linux-amd64 --capacity
           else
-            echo "Capacity test skipped: insufficient free memory"
+            echo "Capacity test skipped: insufficient memory or descriptors"
           fi
