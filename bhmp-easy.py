@@ -835,6 +835,49 @@ def prompt(label: str, default: str = "") -> str:
     return input(label + (f" [{default}]" if default else "") + ": ").strip() or default
 
 
+def bounded_prompt(label: str, default: int, minimum: int, maximum: int) -> int:
+    raw = prompt(f"{label} ({minimum}-{maximum})", str(default))
+    if not raw.isdigit():
+        raise ManagerError(f"{label} must be a whole number.")
+    value = int(raw)
+    if not minimum <= value <= maximum:
+        raise ManagerError(f"{label} must be between {minimum} and {maximum}.")
+    return value
+
+
+def configure_xtcpmux_manual(config: dict, role: str) -> None:
+    """Apply explicit, fixed XTCPMUX values; leave automatic setup unchanged."""
+    print("\\n=== Manual XTCPMUX Settings ===")
+    print("Manual mode disables adaptive pool resizing and automatic tuning.")
+    pool = None
+    if role == "client":
+        pool = bounded_prompt("Client connection pool sessions", 8, 1, 128)
+        config["transport"]["connection_pool"] = pool
+    else:
+        config["transport"].pop("connection_pool", None)
+        print("Server accepts client-created sessions; connection pool is set on the client.")
+    concurrency = bounded_prompt("MUX streams per session", 64, 1, 512)
+    capacity = min(pool * concurrency, 32768) if pool is not None else 32768
+    max_default = min(capacity, 4096)
+    maximum = bounded_prompt("Maximum simultaneous streams", max_default, 1, capacity)
+    frame_text = prompt("MUX frame size bytes (4096/8192/16384/32768)", "32768")
+    if frame_text not in ("4096", "8192", "16384", "32768"):
+        raise ManagerError("Frame size must be 4096, 8192, 16384 or 32768 bytes.")
+    receive_mib = bounded_prompt("MUX receive buffer MiB", 4, 1, 16)
+    stream_mib = bounded_prompt("MUX stream buffer MiB", 1, 1, 4)
+    workers = bounded_prompt("Core workers (0 uses core default)", 2, 0, 16)
+    config["transport"].update(adaptive_pool=False, nodelay=True, keepalive_period=20,
+                               heartbeat_interval=5, heartbeat_timeout=30)
+    config["mux"].update(mux_concurrency=concurrency, mux_framesize=int(frame_text),
+                         mux_recievebuffer=receive_mib * 1024 * 1024,
+                         mux_streambuffer=stream_mib * 1024 * 1024, stream_open_timeout=5)
+    config.setdefault("tuning", {}).update(auto_tuning=False, workers=workers,
+                                           tuning_profile="balanced", buffer_profile="balanced",
+                                           max_connections=maximum)
+    print("Manual XTCPMUX:", mux_summary(config))
+    print("Match streams/session and frame/buffer values on both peers; pool is client-side.")
+
+
 def add_health(manager, config):
     import socket
     if config["transport"]["type"] == "tun" or config.get("tun", {}).get("health_port"):
@@ -1136,6 +1179,15 @@ def _configure_tunnel(manager: Manager) -> None:
     else:
         raise ManagerError("Invalid transport selection.")
 
+    xtcpmux_mode = "automatic"
+    if transport == "xtcpmux":
+        print("\\nXTCPMUX setup mode")
+        print("1) Automatic - current defaults")
+        print("2) Manual - set pool, maximum streams, concurrency and buffers")
+        xtcpmux_mode = prompt("Select setup mode [1/2]", "1")
+        if xtcpmux_mode not in ("1", "2"):
+            raise ManagerError("Invalid XTCPMUX setup mode.")
+
     argv = ["create", "--mode", role, "--transport", transport]
     if role == "server":
         listen = prompt("Bind address or tunnel port", "0.0.0.0:8443")
@@ -1225,6 +1277,8 @@ def _configure_tunnel(manager: Manager) -> None:
     secret_path, generated = enter_secret(manager, role, name, kind)
     argv += ["--secret-file", str(secret_path)]
     config = build_config(parser().parse_args(argv))
+    if transport == "xtcpmux" and xtcpmux_mode == "2":
+        configure_xtcpmux_manual(config, role)
     add_health(manager, config)
     manager.create(name, config, start=True)
     print(f"\nTunnel created: {name}")
