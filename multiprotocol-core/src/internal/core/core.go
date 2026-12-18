@@ -1252,7 +1252,13 @@ func (e *Engine) startHybridUDP(mapping Mapping) error {
 				}
 			}
 			if flow.mode == "quic" {
-				err = flow.session.Send(flow.id, buffer[:n])
+				session := flow.session
+				err = session.Send(flow.id, buffer[:n])
+				if err != nil && session.Context().Err() != nil && e.hybridFallbackEnabled() {
+					if fallbackErr := e.activateHybridFallback(flow, mapping.Target); fallbackErr == nil {
+						err = wire.WriteFrame(flow.fallback, buffer[:n])
+					}
+				}
 			} else if flow.fallback != nil {
 				err = wire.WriteFrame(flow.fallback, buffer[:n])
 			} else {
