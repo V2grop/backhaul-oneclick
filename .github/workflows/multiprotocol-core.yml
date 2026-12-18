@@ -1,0 +1,44 @@
+name: Multi-protocol core CI
+
+on:
+  push:
+    branches:
+      - codex/multiprotocol-core-xwsmux-xtcpmux
+    paths:
+      - 'multiprotocol-core/**'
+      - '.github/workflows/multiprotocol-core.yml'
+  pull_request:
+    paths:
+      - 'multiprotocol-core/**'
+      - '.github/workflows/multiprotocol-core.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  go-tests:
+    if: ${{ hashFiles('multiprotocol-core/go.mod') != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: multiprotocol-core/go.sum
+      - name: Unit and integration tests
+        working-directory: multiprotocol-core
+        env:
+          GOTOOLCHAIN: local
+          GOPROXY: off
+          GOSUMDB: off
+        run: go test -mod=vendor ./...
+      - name: Race tests
+        working-directory: multiprotocol-core
+        env:
+          GOTOOLCHAIN: local
+          GOPROXY: off
+          GOSUMDB: off
+        run: go test -race -mod=vendor ./...
+      - name: Manager tests
+        working-directory: multiprotocol-core
+        run: python3 scripts/test-manager.py
