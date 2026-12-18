@@ -11,8 +11,9 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringI
     core = root / 'test'
     shutil.copyfile('/bin/true', core)
     mgr.install(core, m.digest(core))
-    with patch.object(m, 'prompt', side_effect=['1', '3', '860', '2087']):
-        m._configure_tunnel(mgr)
+    with patch.object(m, 'prompt', side_effect=['2', '3', '1', '127.0.0.1:860']):
+        with patch.object(m, 'paste_token', return_value='a' * 22):
+            m._configure_tunnel(mgr)
     n = 'server-860'
     p = mgr.config_path(n)
     original = m.read_config(p)
@@ -21,7 +22,7 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringI
         with patch.object(m, 'prompt', side_effect=['11', '1', *args, '0']):
             m.wizard(mgr)
         return m.read_config(p)
-    for key in ['game', 'fast']:
+    for key in ['game', 'fast', 'social']:
         for i in range(1, 129):
             for auto in [True, False]:
                 cfg = copy.deepcopy(original)
@@ -34,7 +35,11 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringI
     fast = tune('2', '64', 'yes')
     assert fast['tuning']['max_connections'] == 32768 and fast['security'] == original['security']
     assert fast['transport']['adaptive_pool'] == False and mgr.status()[0]['active']
-    assert tune('3', 'y') == original
+    assert tune('4', 'y') == original
+    social = tune('3', '64', 'yes')
+    assert social['tuning']['max_connections'] == 32768
+    assert social['mux'] == fast['mux'] and social['transport'] == fast['transport']
+    assert tune('4', 'y') == original
     game = tune('1', 'A8', 'y')
     assert game['transport']['adaptive_pool'] and game['tuning']['max_connections'] == 1024
     assert mgr.state()['tunnels'][n]['previous_mux'] == m.mux_snapshot(original)
