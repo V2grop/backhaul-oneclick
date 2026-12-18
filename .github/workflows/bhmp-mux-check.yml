@@ -1,7 +1,7 @@
 name: BHMP MUX loopback tests
 on:
   push:
-    branches: [codex/multiprotocol-core-xwsmux-xtcpmux]
+    branches: [codex/multiprotocol-core-xwsmux-xtcpmux, fix/xtcpmux-social-capacity]
     paths: ['bhmp-easy.py', 'tests/mux_loopback.py', 'tests/xtcpmux_manual.py', '.github/workflows/bhmp-mux-check.yml']
 permissions:
   contents: read
