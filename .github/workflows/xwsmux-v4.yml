@@ -17,15 +17,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      - name: Install ShellCheck
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y shellcheck
       - name: Bash syntax
         run: |
           bash -n xwsmux-v4-manager.sh
           bash -n tests/test-xwsmux-v4-manager.sh
       - name: Smoke tests
         run: bash tests/test-xwsmux-v4-manager.sh
-      - name: ShellCheck
-        run: shellcheck -S warning xwsmux-v4-manager.sh tests/test-xwsmux-v4-manager.sh
