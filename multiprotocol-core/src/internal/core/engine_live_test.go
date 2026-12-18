@@ -272,6 +272,92 @@ func TestEngineLiveHalfCloseWithSinglePeerAndFlowSlot(t *testing.T) {
 	}
 }
 
+func liveWaitHybridFallback(t *testing.T, address string) {
+	t.Helper()
+	client := &http.Client{Timeout: 200 * time.Millisecond}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		response, err := client.Get("http://" + address + "/health")
+		if err == nil {
+			var state struct {
+				HybridFallbacks uint64 `json:"hybrid_fallbacks"`
+			}
+			decodeErr := json.NewDecoder(io.LimitReader(response.Body, 65536)).Decode(&state)
+			response.Body.Close()
+			if decodeErr == nil && response.StatusCode == 200 && state.HybridFallbacks > 0 {
+				return
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("XTCPMUX fallback was not activated when QUIC UDP was unavailable")
+}
+
+func TestEngineLiveHybridFallsBackToXTCPMUXWhenUDPUnavailable(t *testing.T) {
+	backend, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	served := make(chan error, 1)
+	go func() {
+		buffer := make([]byte, 65507)
+		_ = backend.SetDeadline(time.Now().Add(10 * time.Second))
+		n, source, readErr := backend.ReadFromUDP(buffer)
+		if readErr != nil {
+			served <- readErr
+			return
+		}
+		written, writeErr := backend.WriteToUDP(buffer[:n], source)
+		if writeErr == nil && written != n {
+			writeErr = io.ErrShortWrite
+		}
+		served <- writeErr
+	}()
+
+	blocked, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockedAddr := blocked.LocalAddr().String()
+	_ = blocked.Close()
+
+	serverConfig, clientConfig, frontend, health := liveConfigPair(t, "xtcpmux-hybrid", backend.LocalAddr().String(), false)
+	clientConfig.Hybrid.UDPPeerAddr = blockedAddr
+	ctx, cancel := context.WithCancel(context.Background())
+	server := liveRun(t, ctx, serverConfig)
+	client := liveRun(t, ctx, clientConfig)
+	t.Cleanup(func() { liveStop(t, cancel, client, server) })
+	liveWaitPeers(t, health, server, client)
+
+	target, err := net.ResolveUDPAddr("udp", frontend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.DialUDP("udp", nil, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(6 * time.Second))
+	payload := []byte("hybrid-fallback-over-xtcpmux")
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	reply := make([]byte, 2048)
+	n, err := conn.Read(reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(reply[:n], payload) {
+		t.Fatalf("XTCPMUX fallback payload mismatch: got=%q want=%q", reply[:n], payload)
+	}
+	if err := <-served; err != nil {
+		t.Fatal("UDP echo backend:", err)
+	}
+	liveWaitHybridFallback(t, health[0])
+}
+
 func TestEngineLiveHybridUDPDatagramAndLargePayload(t *testing.T) {
 	backend, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 	if err != nil {
