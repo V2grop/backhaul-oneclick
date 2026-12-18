@@ -1089,19 +1089,23 @@ func (e *Engine) hybridClientControlLoop(session *hybrid.Session) {
 	}
 }
 
-func (e *Engine) openHybridClientFlow(session *hybrid.Session, request hybrid.Flow) {
-	if request.ID == 0 || request.Target == "" {
+func (e *Engine) openHybridClientFlow(session *hybrid.Session, request hybrid.FlowRequest) {
+	reject := func() {
+		_ = request.Ack(false)
 		e.stats.Rejected.Add(1)
+	}
+	if request.ID == 0 || request.Target == "" {
+		reject()
 		return
 	}
 	remote, err := net.ResolveUDPAddr("udp", request.Target)
 	if err != nil {
-		e.stats.Rejected.Add(1)
+		reject()
 		return
 	}
 	conn, err := net.DialUDP("udp", nil, remote)
 	if err != nil {
-		e.stats.Rejected.Add(1)
+		reject()
 		return
 	}
 	flow := &hybridClientFlow{conn: conn, session: session}
@@ -1110,7 +1114,7 @@ func (e *Engine) openHybridClientFlow(session *hybrid.Session, request hybrid.Fl
 	if len(e.hybridClientFlows) >= e.cfg.Hybrid.MaxUDPFlows {
 		e.hybridFlowsMu.Unlock()
 		conn.Close()
-		e.stats.Rejected.Add(1)
+		reject()
 		return
 	}
 	if old := e.hybridClientFlows[request.ID]; old != nil {
@@ -1118,6 +1122,16 @@ func (e *Engine) openHybridClientFlow(session *hybrid.Session, request hybrid.Fl
 	}
 	e.hybridClientFlows[request.ID] = flow
 	e.hybridFlowsMu.Unlock()
+	if err := request.Ack(true); err != nil {
+		conn.Close()
+		e.hybridFlowsMu.Lock()
+		if e.hybridClientFlows[request.ID] == flow {
+			delete(e.hybridClientFlows, request.ID)
+		}
+		e.hybridFlowsMu.Unlock()
+		e.stats.Rejected.Add(1)
+		return
+	}
 	e.launch(func() {
 		defer func() {
 			conn.Close()
