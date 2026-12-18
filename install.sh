@@ -45,5 +45,5 @@ curl -fL --retry 3 --connect-timeout 15 "$BASE_URL/$SUMS_NAME" -o "$TMP/$SUMS_NA
 info "Downloading installer and verified source patch..."
 curl -fL --retry 3 --connect-timeout 15 "$INSTALLER_URL" -o "$TMP/install-local.sh"
 curl -fL --retry 3 --connect-timeout 15 "https://raw.githubusercontent.com/V2grop/backhaul-oneclick/d5d8d21c092306c8d0fe58231e2348812ce4d5d0/patches/internal-core-retry.go" -o "$TMP/retry.go"
-curl -fL --retry 3 --connect-timeout 15 "https://raw.githubusercontent.com/V2grop/backhaul-oneclick/725d45c27dba2f56b75cd2a1090ea41c9c34a166/patches/restore-classic-menu.py" -o "$TMP/restore-classic-menu.py"
+curl -fL --retry 3 --connect-timeout 15 "https://raw.githubusercontent.com/V2grop/backhaul-oneclick/6e65a44f06c7170fbe8c42268d04e58094a97645/patches/restore-classic-menu.py" -o "$TMP/restore-classic-menu.py"
 bash "$TMP/install-local.sh" "$TMP/$ARCHIVE_NAME" "$TMP/$ASSET" "$TMP/$SUMS_NAME" "$TMP/retry.go" "$TMP/restore-classic-menu.py"
