@@ -1198,12 +1198,15 @@ def _configure_tunnel(manager: Manager) -> None:
         raise ManagerError("Invalid transport selection.")
 
     xtcpmux_mode = "automatic"
-    if transport == "xtcpmux":
+    if transport in ("xtcpmux", "xtcpmux-hybrid"):
         print("\nXTCPMUX setup mode")
         print("1) Automatic - current defaults")
         print("2) Manual - customize pool, XTCP Max, concurrency and buffers")
         print("3) Social Browsing - Fast-compatible capacity for high concurrent feeds")
         print("MTU applies to TUN interfaces, not to the XTCPMUX TCP transport.")
+        if transport == "xtcpmux-hybrid":
+            print("Hybrid uses XTCPMUX over TCP plus authenticated QUIC over UDP on the same port number.")
+            print("Allow both TCP and UDP in the server firewall. UDP falls back to XTCPMUX when unavailable.")
         xtcpmux_mode = prompt("Select setup mode [1/3]", "1")
         if xtcpmux_mode not in ("1", "2", "3"):
             raise ManagerError("Invalid XTCPMUX setup mode.")
@@ -1295,14 +1298,14 @@ def _configure_tunnel(manager: Manager) -> None:
         if not manager.root:
             check_resources({"listener":{"bind_addr":listen},"ports":{"mapping":ports(ports_value)}})
     manual_settings = None
-    if transport == "xtcpmux" and xtcpmux_mode == "2":
+    if transport in ("xtcpmux", "xtcpmux-hybrid") and xtcpmux_mode == "2":
         manual_settings = collect_xtcpmux_manual(role)
     secret_path, generated = enter_secret(manager, role, name, kind)
     argv += ["--secret-file", str(secret_path)]
     config = build_config(parser().parse_args(argv))
     if manual_settings is not None:
         apply_xtcpmux_manual(config, manual_settings)
-    elif transport == "xtcpmux" and xtcpmux_mode == "3":
+    elif transport in ("xtcpmux", "xtcpmux-hybrid") and xtcpmux_mode == "3":
         limit = tune_mux(config, "social", MUX_PROFILES["social"][0], adaptive=False)
         print(f"Social Browsing preset applied with Fast-compatible capacity | XTCP Max={limit} streams.")
         print("Apply the same profile on both peers. This preset avoids the former 512-stream ceiling.")
