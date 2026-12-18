@@ -5,7 +5,7 @@ VERSION="0.2.0-preview"
 ARCHIVE_NAME="backhaul-multiprotocol-core-v0.2.0-preview.zip"
 RELEASE_URL="https://github.com/V2grop/backhaul-oneclick/releases/download/v0.2.0-preview/${ARCHIVE_NAME}"
 EXPECTED_SHA256="b0e3173ee4b8d63663df4e74274fcbf5ef2c7a1daeb74dd5df6fa3bfadbf9761"
-INSTALLER_URL="https://raw.githubusercontent.com/V2grop/backhaul-oneclick/codex/multiprotocol-core-xwsmux-xtcpmux/install-local.sh"
+INSTALLER_URL="https://raw.githubusercontent.com/V2grop/backhaul-oneclick/78f1f08a6b86e2a268e8979fc793b572256158fa/install-local.sh"
 
 fail(){ printf '\033[1;31m[ERROR]\033[0m %s\n' "$*" >&2; exit 1; }
 info(){ printf '\033[1;36m[INFO]\033[0m %s\n' "$*"; }
