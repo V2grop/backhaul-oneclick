@@ -70,4 +70,39 @@ with patch.object(bhmp, "prompt", side_effect=["8", "64", "512", "12345"]):
     else:
         raise AssertionError("unsupported frame size was accepted")
 
-print("PASS: manual XTCPMUX client/server settings, limits, frame validation and token preservation")
+# Social-browsing preset: client pool is fixed; server does not get a client pool.
+social_client = base_config("client")
+social_limit = bhmp.tune_mux(social_client, "social", 8, adaptive=False)
+assert social_limit == 512
+assert social_client["transport"]["connection_pool"] == 8
+assert social_client["transport"]["adaptive_pool"] is False
+assert social_client["transport"]["nodelay"] is True
+assert social_client["transport"]["keepalive_period"] == 20
+assert social_client["transport"]["heartbeat_interval"] == 5
+assert social_client["transport"]["heartbeat_timeout"] == 30
+assert social_client["mux"]["mux_concurrency"] == 64
+assert social_client["mux"]["mux_framesize"] == 16384
+assert social_client["mux"]["mux_recievebuffer"] == 4 * 1024 * 1024
+assert social_client["mux"]["mux_streambuffer"] == 1 * 1024 * 1024
+assert social_client["mux"]["stream_open_timeout"] == 5
+assert social_client["tuning"]["max_connections"] == 512
+assert social_client["tuning"]["tuning_profile"] == "latency"
+assert "Social Browsing" in bhmp.mux_summary(social_client)
+bhmp.config_bytes(social_client)
+
+social_server = base_config("server")
+social_limit = bhmp.tune_mux(social_server, "social", 8, adaptive=False)
+assert social_limit == 512
+assert "connection_pool" not in social_server["transport"]
+assert social_server["transport"]["adaptive_pool"] is False
+assert social_server["tuning"]["max_connections"] == 512
+bhmp.config_bytes(social_server)
+
+# Snapshot/restore must include stream_open_timeout.
+saved_social = bhmp.mux_snapshot(social_client)
+social_client["mux"]["stream_open_timeout"] = 12
+bhmp.restore_mux(social_client, saved_social)
+assert social_client["mux"]["stream_open_timeout"] == 5
+
+print("PASS: manual XTCPMUX settings and Social Browsing preset on client/server")
+
