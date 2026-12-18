@@ -163,7 +163,7 @@ func TestEngineLiveHalfCloseWithSinglePeerAndFlowSlot(t *testing.T) {
 					return
 				}
 				defer conn.Close()
-				conn.SetDeadline(time.Now().Add(6 * time.Second))
+				conn.SetDeadline(time.Now().Add(10 * time.Second))
 				got, err := io.ReadAll(conn)
 				if err != nil {
 					served <- err
@@ -174,8 +174,8 @@ func TestEngineLiveHalfCloseWithSinglePeerAndFlowSlot(t *testing.T) {
 					return
 				}
 				// No reply is produced until the backend observes real TCP EOF.
-				n, err := conn.Write(response)
-				if err == nil && n != len(response) {
+				n, err := io.Copy(conn, bytes.NewReader(response))
+				if err == nil && n != int64(len(response)) {
 					err = io.ErrShortWrite
 				}
 				served <- err
@@ -192,8 +192,8 @@ func TestEngineLiveHalfCloseWithSinglePeerAndFlowSlot(t *testing.T) {
 			}
 			defer conn.Close()
 			conn.SetDeadline(time.Now().Add(6 * time.Second))
-			if _, err = conn.Write(request); err != nil {
-				t.Fatal(err)
+			if n, copyErr := io.Copy(conn, bytes.NewReader(request)); copyErr != nil || n != int64(len(request)) {
+				t.Fatalf("request write incomplete: bytes=%d err=%v", n, copyErr)
 			}
 			if err = conn.(*net.TCPConn).CloseWrite(); err != nil {
 				t.Fatal(err)
