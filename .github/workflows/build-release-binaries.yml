@@ -39,7 +39,8 @@ jobs:
           test -f "$SRC/vendor/modules.txt"
           test -f "$SRC/scripts/backhaul-manager.py"
           install -m 0644 patches/internal-core-retry.go "$SRC/internal/core/retry.go"
-          python3 patches/inspect-manager.py "$SRC/scripts/backhaul-manager.py"
+          python3 patches/restore-classic-menu.py "$SRC/scripts/backhaul-manager.py"
+          python3 -m py_compile "$SRC/scripts/backhaul-manager.py"
           echo "SRC=$SRC" >> "$GITHUB_ENV"
       - name: Run Go and manager tests
         env:
