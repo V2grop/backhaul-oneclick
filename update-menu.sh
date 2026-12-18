@@ -1,16 +1,27 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-MANAGER="/usr/local/bin/backhaul-manager"
+MANAGER="/usr/local/bin/backhaul-manager.py"
 STATE="/var/lib/backhaul-manager/state.json"
 PATCH_URL="https://raw.githubusercontent.com/V2grop/backhaul-oneclick/a92a9491f1c1b452d613cb3c82c77321f6349661/patches/restore-classic-menu.py"
 
 fail(){ printf '\033[1;31m[ERROR]\033[0m %s\n' "$*" >&2; exit 1; }
 if [ "$(id -u)" != "0" ]; then fail "Run as root."; fi
+if [[ ! -f "$MANAGER" || -L "$MANAGER" || ! -f "$STATE" || -L "$STATE" ]]; then
+    printf '%s\n' "This updater requires the managed Python installation." >&2
+    for path in "$MANAGER" "$STATE" /usr/local/bin/backhaul-manager /usr/local/bin/backhaul.sh /root/backhaul-core/backhaul.sh /root/backhaul_manager_v3{,_en}.sh; do
+        if [[ -L "$path" ]]; then
+            printf 'symlink: %s\n' "$path" >&2
+        elif [[ -f "$path" ]]; then
+            printf 'found: %s\n' "$path" >&2
+        else
+            printf 'missing or not regular: %s\n' "$path" >&2
+        fi
+    done
+    fail "Cannot patch this installation. No changes made."
+fi
 command -v curl >/dev/null 2>&1 || fail "curl is required."
 command -v python3 >/dev/null 2>&1 || fail "Python 3 is required."
-[[ -f "$MANAGER" && ! -L "$MANAGER" ]] || fail "Installed Backhaul manager was not found or is not a regular file."
-[[ -f "$STATE" && ! -L "$STATE" ]] || fail "Backhaul manager state was not found or is not a regular file."
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -108,4 +119,4 @@ print("Tunnel names are assigned automatically; no manual Tunnel ID is requested
 
 PY
 
-exec /usr/local/bin/backhaul-manager menu
+python3 "$MANAGER" menu
