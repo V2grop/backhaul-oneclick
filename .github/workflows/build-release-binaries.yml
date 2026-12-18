@@ -41,6 +41,13 @@ jobs:
           install -m 0644 patches/internal-core-retry.go "$SRC/internal/core/retry.go"
           python3 patches/restore-classic-menu.py "$SRC/scripts/backhaul-manager.py"
           python3 -m py_compile "$SRC/scripts/backhaul-manager.py"
+          MENU_TEST_ROOT="$(mktemp -d)"
+          printf '0\n' | python3 "$SRC/scripts/backhaul-manager.py" --root "$MENU_TEST_ROOT" menu > menu-smoke.txt
+          grep -Fq '1) Configure a new tunnel' menu-smoke.txt
+          grep -Fq '2) Tunnel management' menu-smoke.txt
+          grep -Fq '3) Check all tunnel statuses' menu-smoke.txt
+          ! grep -Fq 'Tunnel ID' menu-smoke.txt
+          rm -rf "$MENU_TEST_ROOT"
           echo "SRC=$SRC" >> "$GITHUB_ENV"
       - name: Run Go and manager tests
         env:
