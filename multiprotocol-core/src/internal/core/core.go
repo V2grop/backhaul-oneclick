@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"runtime"
@@ -718,10 +717,8 @@ func (e *Engine) duplex(a, b net.Conn) {
 		if n > 0 {
 			e.stats.Bytes.Add(uint64(n))
 		}
-		log.Printf("duplex finished src=%T dst=%T bytes=%d err=%v", src, dst, n, copyErr)
 		if copyErr != nil {
 			e.stats.Rejected.Add(1)
-			log.Printf("duplex copy stopped: %T: %v", copyErr, copyErr)
 		}
 		halfClose(dst)
 		finished <- struct{}{}
