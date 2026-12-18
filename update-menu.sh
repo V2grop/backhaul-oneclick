@@ -17,13 +17,14 @@ trap 'rm -rf "$TMP"' EXIT
 curl -fL --retry 3 --connect-timeout 15 "$PATCH_URL" -o "$TMP/restore-classic-menu.py"
 
 python3 - "$MANAGER" "$STATE" "$TMP/restore-classic-menu.py" <<'PY'
+import fcntl
 import hashlib
 import json
 import os
-import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 manager = Path(sys.argv[1])
@@ -31,58 +32,80 @@ state_path = Path(sys.argv[2])
 patch = Path(sys.argv[3])
 
 for path in (manager, state_path, patch):
-    if path.is_symlink() or not path.is_file():
-        raise SystemExit(f"Refusing unsafe path: {path}")
-    if path.stat().st_uid != 0:
-        raise SystemExit(f"Refusing non-root-owned file: {path}")
+    if path.is_symlink() or not path.is_file() or path.stat().st_uid != 0:
+        raise SystemExit(f"Refusing unsafe or non-root-owned file: {path}")
 
-try:
-    state = json.loads(state_path.read_text(encoding="utf-8"))
-except (OSError, ValueError, UnicodeError) as error:
-    raise SystemExit("Cannot read Backhaul manager state safely.") from error
+lock_path = state_path.parent / "lock"
+if lock_path.is_symlink():
+    raise SystemExit("Refusing a symbolic-link manager lock.")
 
-key = str(manager)
-expected = state.get("manager_files", {}).get(key)
-if not isinstance(expected, str) or hashlib.sha256(manager.read_bytes()).hexdigest() != expected:
-    raise SystemExit("Installed manager does not match its recorded checksum; refusing to overwrite it.")
-
-original = manager.read_bytes()
-if b"def _configure_tunnel(manager: Manager)" in original and b"1) Configure a new tunnel" in original:
-    print("Classic Backhaul menu is already installed.")
-    raise SystemExit(0)
-
-temporary_manager = manager.with_name(manager.name + ".new")
-temporary_state = state_path.with_name(state_path.name + ".new")
-backup_manager = manager.with_name(manager.name + ".menu-backup")
-
-try:
-    shutil.copyfile(manager, temporary_manager)
-    os.chmod(temporary_manager, 0o755)
-    subprocess.run([sys.executable, str(patch), str(temporary_manager)], check=True)
-    updated = temporary_manager.read_bytes()
-    compile(updated.decode("utf-8"), str(manager), "exec")
-
-    state["manager_files"][key] = hashlib.sha256(updated).hexdigest()
-    temporary_state.write_text(json.dumps(state, sort_keys=True) + "\n", encoding="utf-8")
-    os.chmod(temporary_state, 0o600)
-
-    shutil.copyfile(manager, backup_manager)
-    os.chmod(backup_manager, stat.S_IMODE(manager.stat().st_mode))
-    os.replace(temporary_manager, manager)
+def write_temp(parent: Path, prefix: str, data: bytes, mode: int) -> Path:
+    fd, name = tempfile.mkstemp(prefix=prefix, dir=parent)
+    path = Path(name)
     try:
-        os.replace(temporary_state, state_path)
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
     except Exception:
-        os.replace(backup_manager, manager)
+        path.unlink(missing_ok=True)
         raise
-    backup_manager.unlink(missing_ok=True)
-except Exception:
-    temporary_manager.unlink(missing_ok=True)
-    temporary_state.unlink(missing_ok=True)
-    backup_manager.unlink(missing_ok=True)
-    raise
+    return path
+
+with lock_path.open("a+b") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError) as error:
+        raise SystemExit("Cannot read Backhaul manager state safely.") from error
+
+    files = state.get("manager_files")
+    if not isinstance(files, dict):
+        raise SystemExit("Manager state has no valid managed-file registry.")
+    key = str(manager)
+    expected = files.get(key)
+    original = manager.read_bytes()
+    if not isinstance(expected, str) or hashlib.sha256(original).hexdigest() != expected:
+        raise SystemExit("Installed manager does not match its recorded checksum; refusing to overwrite it.")
+
+    if b"def _configure_tunnel(manager: Manager)" in original and b"1) Configure a new tunnel" in original:
+        print("Classic Backhaul menu is already installed.")
+        raise SystemExit(0)
+
+    mode = stat.S_IMODE(manager.stat().st_mode)
+    temporary_manager = write_temp(manager.parent, ".backhaul-manager-new-", original, mode)
+    temporary_state = None
+    backup_manager = None
+    try:
+        subprocess.run([sys.executable, str(patch), str(temporary_manager)], check=True)
+        updated = temporary_manager.read_bytes()
+        compile(updated.decode("utf-8"), str(manager), "exec")
+
+        state["manager_files"][key] = hashlib.sha256(updated).hexdigest()
+        state_bytes = (json.dumps(state, sort_keys=True) + "\n").encode("utf-8")
+        temporary_state = write_temp(state_path.parent, ".backhaul-state-new-", state_bytes, 0o600)
+        backup_manager = write_temp(manager.parent, ".backhaul-manager-backup-", original, mode)
+
+        os.replace(temporary_manager, manager)
+        try:
+            os.replace(temporary_state, state_path)
+        except Exception:
+            os.replace(backup_manager, manager)
+            backup_manager = None
+            raise
+        backup_manager.unlink(missing_ok=True)
+        backup_manager = None
+    finally:
+        temporary_manager.unlink(missing_ok=True)
+        if temporary_state:
+            temporary_state.unlink(missing_ok=True)
+        if backup_manager:
+            backup_manager.unlink(missing_ok=True)
 
 print("Classic Backhaul menu installed.")
 print("Tunnel names are assigned automatically; no manual Tunnel ID is requested.")
+
 PY
 
 exec /usr/local/bin/backhaul-manager menu
