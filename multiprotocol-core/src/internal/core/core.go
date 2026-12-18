@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"runtime"
@@ -719,11 +720,9 @@ func (e *Engine) duplex(a, b net.Conn) {
 		}
 		if copyErr != nil {
 			e.stats.Rejected.Add(1)
-			_ = dst.Close()
-			_ = src.Close()
-		} else {
-			halfClose(dst)
+			log.Printf("duplex copy stopped: %T: %v", copyErr, copyErr)
 		}
+		halfClose(dst)
 		finished <- struct{}{}
 	}
 	go copyTo(a, b)
