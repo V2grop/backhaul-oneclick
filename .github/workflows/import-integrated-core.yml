@@ -1,0 +1,97 @@
+name: Import and validate integrated Go core
+
+on:
+  push:
+    branches: [feature/quicmux-udp]
+    paths: ['.github/workflows/import-integrated-core.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  import-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out feature branch
+        uses: actions/checkout@v4
+        with:
+          ref: feature/quicmux-udp
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.2'
+          cache: false
+
+      - name: Download and verify the exact v0.2.0 source bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          url='https://github.com/V2grop/backhaul-oneclick/releases/download/v0.2.0-preview/backhaul-multiprotocol-core-v0.2.0-preview.zip'
+          curl --fail --location --retry 3 --connect-timeout 20 "$url" -o /tmp/core.zip
+          echo 'b0e3173ee4b8d63663df4e74274fcbf5ef2c7a1daeb74dd5df6fa3bfadbf9761  /tmp/core.zip' | sha256sum --check
+          mkdir -p /tmp/core-src
+          unzip -q /tmp/core.zip -d /tmp/core-src
+          mapfile -t roots < <(find /tmp/core-src -mindepth 1 -maxdepth 1 -type d)
+          test "${#roots[@]}" -eq 1
+          src="${roots[0]}"
+          test -f "$src/go.mod"
+          test -f "$src/vendor/modules.txt"
+          grep -q 'XWSMUX / XTCPMUX optimization preview' "$src/README.md"
+          mkdir -p multiprotocol-core/src
+          cp -a "$src"/. multiprotocol-core/src/
+          # Keep a single BHMP manager and installer at repository root.
+          rm -f multiprotocol-core/src/scripts/backhaul-manager.py
+          rm -f multiprotocol-core/src/scripts/backhaul.sh
+          rm -f multiprotocol-core/src/scripts/install.sh
+          rm -f multiprotocol-core/src/scripts/test-manager.py
+          test -f multiprotocol-core/src/cmd/backhaul/main.go
+          test -f multiprotocol-core/src/internal/core/core.go
+          test -f multiprotocol-core/src/LICENSE
+
+      - name: Test imported Go core
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd multiprotocol-core/src
+          export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0
+          go test -mod=vendor ./...
+          go test -race -mod=vendor ./...
+
+      - name: Build integrated Linux core for both supported architectures
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd multiprotocol-core/src
+          export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0
+          mkdir -p ../../build
+          GOOS=linux GOARCH=amd64 go build -mod=vendor -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o ../../build/bhmp-core-linux-amd64 ./cmd/backhaul
+          GOOS=linux GOARCH=arm64 go build -mod=vendor -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o ../../build/bhmp-core-linux-arm64 ./cmd/backhaul
+          sha256sum ../../build/bhmp-core-linux-* > ../../build/SHA256SUMS
+
+      - name: Commit imported source into the main project
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add multiprotocol-core/src
+          if git diff --cached --quiet; then
+            echo 'Core source is already imported.'
+          else
+            git commit -m 'Import Go multiprotocol core into integrated project'
+            git push origin HEAD:feature/quicmux-udp
+          fi
+
+      - name: Keep build artifacts for installer integration
+        uses: actions/upload-artifact@v4
+        with:
+          name: bhmp-integrated-core-linux-preview
+          path: |
+            build/bhmp-core-linux-amd64
+            build/bhmp-core-linux-arm64
+            build/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
