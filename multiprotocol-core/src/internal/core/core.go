@@ -1311,6 +1311,11 @@ func (e *Engine) startHybridUDP(mapping Mapping) error {
 					if fallbackErr := e.activateHybridFallback(flow, mapping.Target); fallbackErr == nil {
 						err = wire.WriteFrame(flow.fallback, buffer[:n])
 					}
+				} else if err != nil && session.Context().Err() == nil {
+					// A full QUIC datagram queue is a per-packet congestion drop,
+					// not a reason to destroy the whole UDP flow or tunnel.
+					e.stats.Rejected.Add(1)
+					err = nil
 				}
 			} else if flow.fallback != nil {
 				err = wire.WriteFrame(flow.fallback, buffer[:n])
