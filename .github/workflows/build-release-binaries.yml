@@ -1,0 +1,80 @@
+name: Build and publish Linux binaries
+
+on:
+  push:
+    branches:
+      - codex/multiprotocol-core-xwsmux-xtcpmux
+    paths:
+      - '.github/workflows/build-release-binaries.yml'
+      - 'patches/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: multiprotocol-release-binaries
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          check-latest: false
+      - name: Download and verify published source
+        env:
+          SOURCE_SHA256: b0e3173ee4b8d63663df4e74274fcbf5ef2c7a1daeb74dd5df6fa3bfadbf9761
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 "https://github.com/V2grop/backhaul-oneclick/releases/download/v0.2.0-preview/backhaul-multiprotocol-core-v0.2.0-preview.zip" -o source.zip
+          echo "$SOURCE_SHA256  source.zip" | sha256sum -c -
+          mkdir source
+          unzip -q source.zip -d source
+          SRC="source/backhaul-multiprotocol-core-v0.2.0-preview"
+          test -f "$SRC/go.mod"
+          test -f "$SRC/vendor/modules.txt"
+          test -f "$SRC/scripts/backhaul-manager.py"
+          install -m 0644 patches/internal-core-retry.go "$SRC/internal/core/retry.go"
+          python3 patches/restore-classic-menu.py "$SRC/scripts/backhaul-manager.py"
+          python3 -m py_compile "$SRC/scripts/backhaul-manager.py"
+          MENU_TEST_ROOT="$(mktemp -d)"
+          printf '0\n' | python3 "$SRC/scripts/backhaul-manager.py" --root "$MENU_TEST_ROOT" menu > menu-smoke.txt
+          grep -Fq '1) Configure a new tunnel' menu-smoke.txt
+          grep -Fq '2) Tunnel management' menu-smoke.txt
+          grep -Fq '3) Check all tunnel statuses' menu-smoke.txt
+          ! grep -Fq 'Tunnel ID' menu-smoke.txt
+          rm -rf "$MENU_TEST_ROOT"
+          echo "SRC=$SRC" >> "$GITHUB_ENV"
+      - name: Run Go and manager tests
+        env:
+          GOTOOLCHAIN: local
+          GOTELEMETRY: off
+          GOPROXY: off
+          GOSUMDB: off
+        run: |
+          set -euo pipefail
+          go -C "$SRC" test -mod=vendor ./...
+          python3 "$SRC/scripts/test-manager.py"
+      - name: Build Linux amd64 and arm64
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          (cd "$SRC" && GOARCH=amd64 sh scripts/build.sh)
+          install -m 0755 "$SRC/build/backhaul" dist/backhaul-linux-amd64
+          rm -f "$SRC/build/backhaul"
+          (cd "$SRC" && GOARCH=arm64 sh scripts/build.sh)
+          install -m 0755 "$SRC/build/backhaul" dist/backhaul-linux-arm64
+          (cd dist && sha256sum backhaul-linux-amd64 backhaul-linux-arm64 > SHA256SUMS-linux.txt)
+      - name: Publish binaries to existing preview release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload v0.2.0-preview \
+            dist/backhaul-linux-amd64 \
+            dist/backhaul-linux-arm64 \
+            dist/SHA256SUMS-linux.txt \
+            --clobber --repo "$GITHUB_REPOSITORY"

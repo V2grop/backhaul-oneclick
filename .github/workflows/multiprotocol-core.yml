@@ -1,0 +1,72 @@
+name: Multi-protocol core CI
+
+on:
+  push:
+    branches:
+      - codex/multiprotocol-core-xwsmux-xtcpmux
+    paths:
+      - 'multiprotocol-core/**'
+      - 'install.sh'
+      - 'install-local.sh'
+      - 'update-menu.sh'
+      - '.github/workflows/multiprotocol-core.yml'
+  pull_request:
+    paths:
+      - 'multiprotocol-core/**'
+      - '.github/workflows/multiprotocol-core.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  installer-syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate installer Bash syntax
+        run: |
+          bash -n install.sh
+          bash -n install-local.sh
+          bash -n update-menu.sh
+          grep -Fq 'id -u' update-menu.sh
+          ! grep -Fq 'EUID' update-menu.sh
+      - name: Verify installer launches upstream manager menu
+        run: grep -F 'exec /usr/local/bin/backhaul-manager menu' install-local.sh
+  go-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check imported source
+        id: source
+        run: |
+          if [ -f multiprotocol-core/go.mod ] && [ -f multiprotocol-core/vendor/modules.txt ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "Source archive has not been imported yet; skipping Go tests."
+          fi
+      - uses: actions/setup-go@v5
+        if: steps.source.outputs.present == 'true'
+        with:
+          go-version: '1.27.2'
+          cache-dependency-path: multiprotocol-core/go.sum
+      - name: Unit and integration tests
+        if: steps.source.outputs.present == 'true'
+        working-directory: multiprotocol-core
+        env:
+          GOTOOLCHAIN: local
+          GOPROXY: off
+          GOSUMDB: off
+        run: go test -mod=vendor ./...
+      - name: Race tests
+        if: steps.source.outputs.present == 'true'
+        working-directory: multiprotocol-core
+        env:
+          GOTOOLCHAIN: local
+          GOPROXY: off
+          GOSUMDB: off
+        run: go test -race -mod=vendor ./...
+      - name: Manager tests
+        if: steps.source.outputs.present == 'true'
+        working-directory: multiprotocol-core
+        run: python3 scripts/test-manager.py

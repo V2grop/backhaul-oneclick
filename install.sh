@@ -1,54 +1,49 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# فقط این مقدار را یک‌بار با نام کاربری و نام ریپوی خودت عوض کن.
-GITHUB_REPO="V2grop/backhaul-oneclick"
-BRANCH="main"
-RAW_BASE="https://raw.githubusercontent.com/${GITHUB_REPO}/${BRANCH}"
+VERSION="0.2.0-preview"
+BASE_URL="https://github.com/V2grop/backhaul-oneclick/releases/download/v0.2.0-preview"
+ARCHIVE_NAME="backhaul-multiprotocol-core-v0.2.0-preview.zip"
+EXPECTED_SOURCE_SHA256="b0e3173ee4b8d63663df4e74274fcbf5ef2c7a1daeb74dd5df6fa3bfadbf9761"
+SUMS_NAME="SHA256SUMS-linux.txt"
+INSTALLER_URL="https://raw.githubusercontent.com/V2grop/backhaul-oneclick/61481d76fa0d02e4c60e802a28f53c9d385a3041/install-local.sh"
 
-BASE_DIR="/root/backhaul-core"
-BIN_PATH="${BASE_DIR}/backhaul_premium"
-INSTALLER_PATH="/root/backhaul_easy_installer.sh"
+fail(){ printf '\033[1;31m[ERROR]\033[0m %s\n' "$*" >&2; exit 1; }
+info(){ printf '\033[1;36m[INFO]\033[0m %s\n' "$*"; }
+ok(){ printf '\033[1;32m[ OK ]\033[0m %s\n' "$*"; }
 
-# هش فایل‌هایی که در این بسته تحویل شده‌اند.
-BIN_SHA256="a57a8e0c4216e7971718104b5c9744a056d110411179fff789933caff0c53428"
-INSTALLER_SHA256="2d958092a05501a924e3d8eb7fb3498fea8db8454388287316867d096563dd8b"
+[[ ${EUID:-$(id -u)} -eq 0 ]] || fail "Run as root: sudo -i"
+[[ "$(uname -s)" == Linux ]] || fail "Linux is required."
+command -v apt-get >/dev/null 2>&1 || fail "This installer currently supports Ubuntu/Debian."
+[[ -d /run/systemd/system ]] || fail "systemd is required."
 
-fail() {
-  printf 'ERROR: %s\n' "$*" >&2
-  exit 1
-}
+info "Checking and installing prerequisites..."
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y --no-install-recommends ca-certificates curl file python3 unzip coreutils
 
-[[ ${EUID:-$(id -u)} -eq 0 ]] || fail "این نصب‌کننده باید با root اجرا شود: sudo -i"
-[[ "$GITHUB_REPO" != "YOUR_GITHUB_USERNAME/YOUR_REPOSITORY" ]] || \
-  fail "داخل install.sh مقدار GITHUB_REPO را با username/repository خودت عوض کن."
-command -v curl >/dev/null 2>&1 || fail "curl نصب نیست. روی Ubuntu/Debian: apt update && apt install -y curl"
-command -v sha256sum >/dev/null 2>&1 || fail "sha256sum روی سیستم پیدا نشد."
+python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3,11) else 1)' || fail "Python 3.11 or newer is required."
 
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+MACHINE="$(uname -m)"
+case "$MACHINE" in
+  x86_64|amd64) ASSET="backhaul-linux-amd64" ;;
+  aarch64|arm64) ASSET="backhaul-linux-arm64" ;;
+  *) fail "Unsupported architecture: $MACHINE" ;;
+esac
 
-printf '[1/4] Downloading core...\n'
-curl -fL --retry 3 --connect-timeout 15 \
-  -o "$TMP_DIR/backhaul_premium" \
-  "$RAW_BASE/backhaul_premium"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
 
-printf '[2/4] Downloading installer...\n'
-curl -fL --retry 3 --connect-timeout 15 \
-  -o "$TMP_DIR/backhaul_easy_installer.sh" \
-  "$RAW_BASE/backhaul_easy_installer.sh"
+info "Downloading Multi-Protocol Core ${VERSION} source..."
+curl -fL --retry 3 --connect-timeout 15 "$BASE_URL/$ARCHIVE_NAME" -o "$TMP/$ARCHIVE_NAME"
+printf '%s  %s\n' "$EXPECTED_SOURCE_SHA256" "$TMP/$ARCHIVE_NAME" | sha256sum -c - || fail "Source archive SHA-256 mismatch."
 
-printf '[3/4] Verifying checksums...\n'
-echo "${BIN_SHA256}  $TMP_DIR/backhaul_premium" | sha256sum -c -
-echo "${INSTALLER_SHA256}  $TMP_DIR/backhaul_easy_installer.sh" | sha256sum -c -
+info "Downloading prebuilt Linux binary for $ASSET..."
+curl -fL --retry 3 --connect-timeout 15 "$BASE_URL/$ASSET" -o "$TMP/$ASSET"
+curl -fL --retry 3 --connect-timeout 15 "$BASE_URL/$SUMS_NAME" -o "$TMP/$SUMS_NAME"
 
-printf '[4/4] Installing files...\n'
-mkdir -p "$BASE_DIR"
-install -o root -g root -m 700 "$TMP_DIR/backhaul_premium" "$BIN_PATH"
-install -o root -g root -m 700 "$TMP_DIR/backhaul_easy_installer.sh" "$INSTALLER_PATH"
-
-printf '\nFiles installed successfully.\n'
-printf 'Core: %s\n' "$BIN_PATH"
-printf 'Installer: %s\n\n' "$INSTALLER_PATH"
-
-exec bash "$INSTALLER_PATH" "$@"
+info "Downloading installer and verified source patch..."
+curl -fL --retry 3 --connect-timeout 15 "$INSTALLER_URL" -o "$TMP/install-local.sh"
+curl -fL --retry 3 --connect-timeout 15 "https://raw.githubusercontent.com/V2grop/backhaul-oneclick/d5d8d21c092306c8d0fe58231e2348812ce4d5d0/patches/internal-core-retry.go" -o "$TMP/retry.go"
+curl -fL --retry 3 --connect-timeout 15 "https://raw.githubusercontent.com/V2grop/backhaul-oneclick/a92a9491f1c1b452d613cb3c82c77321f6349661/patches/restore-classic-menu.py" -o "$TMP/restore-classic-menu.py"
+bash "$TMP/install-local.sh" "$TMP/$ARCHIVE_NAME" "$TMP/$ASSET" "$TMP/$SUMS_NAME" "$TMP/retry.go" "$TMP/restore-classic-menu.py"

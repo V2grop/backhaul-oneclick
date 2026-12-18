@@ -1,0 +1,36 @@
+name: BHMP MUX loopback tests
+on:
+  push:
+    branches: [codex/multiprotocol-core-xwsmux-xtcpmux, fix/xtcpmux-social-capacity-v2]
+    paths: ['bhmp-easy.py', 'tests/mux_loopback.py', 'tests/bhmp_profiles.py', 'tests/xtcpmux_manual.py', '.github/workflows/bhmp-mux-check.yml']
+  pull_request:
+    branches: [codex/multiprotocol-core-xwsmux-xtcpmux]
+    paths: ['bhmp-easy.py', 'tests/mux_loopback.py', 'tests/bhmp_profiles.py', 'tests/xtcpmux_manual.py', '.github/workflows/bhmp-mux-check.yml']
+permissions:
+  contents: read
+jobs:
+  loopback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify Linux core and run local MUX tests
+        run: |
+          set -euo pipefail
+          base=https://github.com/V2grop/backhaul-oneclick/releases/download/v0.2.0-preview
+          curl -fsSL --retry 2 "$base/SHA256SUMS-linux.txt" -o sums
+          curl -fsSL --retry 2 "$base/backhaul-linux-amd64" -o backhaul-linux-amd64
+          grep -E '^[0-9a-fA-F]{64} [ *]backhaul-linux-amd64$' sums | sha256sum -c -
+          chmod 700 backhaul-linux-amd64
+          ulimit -Sn "$(ulimit -Hn)"
+          echo "FD limit: $(ulimit -Sn)"
+          python3 -I tests/xtcpmux_manual.py
+          python3 -I tests/mux_loopback.py ./backhaul-linux-amd64
+          if [ "$(ulimit -Sn)" -ge 61000 ] && [ "$(awk '/MemAvailable/ {print $2}' /proc/meminfo)" -gt 7200000 ]; then
+            cpu_pair=$(python3 -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')
+            taskset -c "$cpu_pair" python3 -I tests/mux_loopback.py ./backhaul-linux-amd64 --capacity
+          else
+            echo "Capacity test skipped: insufficient memory or descriptors"
+          fi
