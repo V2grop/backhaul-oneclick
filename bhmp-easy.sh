@@ -68,12 +68,12 @@ fetch(){
 }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-fetch https://raw.githubusercontent.com/V2grop/backhaul-oneclick/ad03f00c5574ebb83611f42858e773885d04b7ab/bhmp-easy.py "$tmp/easy.py"
+fetch https://raw.githubusercontent.com/V2grop/backhaul-oneclick/9aa02472ffd5c63eaa7aa655943ef73de8bf0bc3/bhmp-easy.py "$tmp/easy.py"
 python3 -I - "$tmp/easy.py" <<'PY'
 import hashlib,sys
 from pathlib import Path
 src=Path(sys.argv[1]).read_bytes()
-if hashlib.sha256(src).hexdigest()!="b144c8d5fae470ef0a0d828309ec5dd6619cb4463a980a1bd35f43fcf12b1dae":
+if hashlib.sha256(src).hexdigest()!="967c8bab1630012ebf6be396a66040192f51bec117d32f791e82b6dea456a76a":
     sys.exit("BHMP menu checksum mismatch")
 compile(src,"bhmp.py","exec")
 PY
