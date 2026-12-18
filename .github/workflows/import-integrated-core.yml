@@ -50,6 +50,18 @@ jobs:
           test -f multiprotocol-core/src/cmd/backhaul/main.go
           test -f multiprotocol-core/src/internal/core/core.go
           test -f multiprotocol-core/src/LICENSE
+          # Keep reconnect jitter strictly inside the documented 30-second ceiling.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("multiprotocol-core/src/internal/core/retry.go")
+          s = p.read_text()
+          old = "\treturn delay + jitter\n"
+          new = "\tdelay += jitter\n\tif delay < time.Millisecond {\n\t\tdelay = time.Millisecond\n\t}\n\tif delay > maxReconnectDelay {\n\t\tdelay = maxReconnectDelay\n\t}\n\treturn delay\n"
+          if old in s:
+              p.write_text(s.replace(old, new, 1))
+          elif new not in s:
+              raise SystemExit("Unexpected retry.go implementation; refusing an unsafe patch")
+          PY
 
       - name: Test imported Go core
         shell: bash
