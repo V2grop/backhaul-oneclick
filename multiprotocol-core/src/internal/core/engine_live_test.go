@@ -278,6 +278,9 @@ func TestEngineLiveHybridUDPDatagramAndLargePayload(t *testing.T) {
 	serverConfig, clientConfig, frontend, health := liveConfigPair(t, "xtcpmux-hybrid", backend.LocalAddr().String(), false)
 	serverConfig.Hybrid.UDPListenAddr = serverConfig.Listener.BindAddr
 	clientConfig.Hybrid.UDPPeerAddr = serverConfig.Listener.BindAddr
+	fallback := true
+	serverConfig.Hybrid.Fallback = &fallback
+	clientConfig.Hybrid.Fallback = &fallback
 	for _, cfg := range []*config.Config{&serverConfig, &clientConfig} {
 		cfg.Defaults()
 		if err := cfg.Validate(); err != nil {
