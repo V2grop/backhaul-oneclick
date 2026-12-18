@@ -862,6 +862,415 @@ func (e *Engine) health() error {
 	e.launch(func() { server.Serve(l) })
 	return nil
 }
+func (e *Engine) currentHybridSession() *hybrid.Session {
+	e.hybridMu.RLock()
+	defer e.hybridMu.RUnlock()
+	return e.hybridSession
+}
+
+func (e *Engine) setHybridSession(session *hybrid.Session) {
+	e.hybridMu.Lock()
+	old := e.hybridSession
+	e.hybridSession = session
+	e.hybridMu.Unlock()
+	if old != nil && old != session {
+		_ = old.Close()
+	}
+}
+
+func (e *Engine) clearHybridSession(session *hybrid.Session) {
+	e.hybridMu.Lock()
+	if e.hybridSession == session {
+		e.hybridSession = nil
+	}
+	e.hybridMu.Unlock()
+}
+
+func (e *Engine) hybridFallbackEnabled() bool {
+	return e.cfg.Hybrid.Fallback != nil && *e.cfg.Hybrid.Fallback
+}
+
+func (e *Engine) startHybridServer() error {
+	listener, err := hybrid.Listen(e.cfg.Hybrid.UDPListenAddr, e.cfg.Security.Token,
+		time.Duration(e.cfg.Transport.KeepalivePeriod)*time.Second)
+	if err != nil {
+		return errors.New("XTCPMUX Hybrid UDP listener could not start")
+	}
+	e.track(listener)
+	e.launch(func() {
+		for {
+			session, acceptErr := listener.Accept(e.ctx)
+			if acceptErr != nil {
+				return
+			}
+			e.track(session)
+			e.setHybridSession(session)
+			e.launch(func() {
+				e.runHybridServerSession(session)
+				e.clearHybridSession(session)
+				e.release(session)
+			})
+		}
+	})
+	return nil
+}
+
+func (e *Engine) startHybridClient() {
+	e.launch(func() {
+		failures := 0
+		for e.ctx.Err() == nil {
+			ctx, cancel := context.WithTimeout(e.ctx, time.Duration(e.cfg.Dialer.DialTimeout)*time.Second)
+			session, err := hybrid.Dial(ctx, e.cfg.Hybrid.UDPPeerAddr, e.cfg.Security.Token,
+				time.Duration(e.cfg.Transport.KeepalivePeriod)*time.Second)
+			cancel()
+			if err == nil {
+				failures = 0
+				e.track(session)
+				e.setHybridSession(session)
+				e.runHybridClientSession(session)
+				e.clearHybridSession(session)
+				e.release(session)
+			} else if failures < 8 {
+				failures++
+			}
+			if e.ctx.Err() != nil {
+				return
+			}
+			timer := time.NewTimer(retryDelay(time.Duration(e.cfg.Dialer.RetryInterval)*time.Second, max(0, failures-1)))
+			select {
+			case <-e.ctx.Done():
+				if !timer.Stop() {
+					<-timer.C
+				}
+				return
+			case <-timer.C:
+			}
+		}
+	})
+}
+
+func (e *Engine) runHybridServerSession(session *hybrid.Session) {
+	done := make(chan struct{}, 2)
+	go func() { e.hybridServerDatagramLoop(session); done <- struct{}{} }()
+	go func() { e.hybridServerControlLoop(session); done <- struct{}{} }()
+	select {
+	case <-e.ctx.Done():
+	case <-session.Context().Done():
+	}
+	_ = session.Close()
+	<-done
+	<-done
+}
+
+func (e *Engine) runHybridClientSession(session *hybrid.Session) {
+	done := make(chan struct{}, 2)
+	go func() { e.hybridClientDatagramLoop(session); done <- struct{}{} }()
+	go func() { e.hybridClientControlLoop(session); done <- struct{}{} }()
+	select {
+	case <-e.ctx.Done():
+	case <-session.Context().Done():
+	}
+	_ = session.Close()
+	<-done
+	<-done
+	e.closeHybridClientFlows(session)
+}
+
+func (e *Engine) hybridServerDatagramLoop(session *hybrid.Session) {
+	for {
+		id, payload, err := session.Receive(session.Context())
+		if err != nil {
+			return
+		}
+		e.writeHybridServerFlow(session, id, payload)
+	}
+}
+
+func (e *Engine) hybridServerControlLoop(session *hybrid.Session) {
+	for {
+		message, err := session.AcceptMessage(session.Context())
+		if err != nil {
+			return
+		}
+		if message.FlowID != 0 && len(message.Payload) > 0 {
+			e.writeHybridServerFlow(session, message.FlowID, message.Payload)
+			continue
+		}
+		// Only the public-side server opens UDP flows. A client-originated flow
+		// request is unexpected and is rejected without changing tunnel state.
+		e.stats.Rejected.Add(1)
+	}
+}
+
+func (e *Engine) writeHybridServerFlow(session *hybrid.Session, id uint64, payload []byte) {
+	e.hybridFlowsMu.Lock()
+	flow := e.hybridServerFlows[id]
+	e.hybridFlowsMu.Unlock()
+	if flow == nil {
+		e.stats.Rejected.Add(1)
+		return
+	}
+	flow.mu.Lock()
+	defer flow.mu.Unlock()
+	if flow.mode != "quic" || flow.session != session {
+		return
+	}
+	if _, err := flow.listener.WriteToUDP(payload, flow.source); err != nil {
+		e.stats.Rejected.Add(1)
+		return
+	}
+	flow.last.Store(time.Now().UnixNano())
+	e.stats.Bytes.Add(uint64(len(payload)))
+}
+
+func (e *Engine) hybridClientDatagramLoop(session *hybrid.Session) {
+	for {
+		id, payload, err := session.Receive(session.Context())
+		if err != nil {
+			return
+		}
+		e.writeHybridClientFlow(session, id, payload)
+	}
+}
+
+func (e *Engine) hybridClientControlLoop(session *hybrid.Session) {
+	for {
+		message, err := session.AcceptMessage(session.Context())
+		if err != nil {
+			return
+		}
+		if message.Flow != nil {
+			e.openHybridClientFlow(session, *message.Flow)
+			continue
+		}
+		if message.FlowID != 0 && len(message.Payload) > 0 {
+			e.writeHybridClientFlow(session, message.FlowID, message.Payload)
+			continue
+		}
+		e.stats.Rejected.Add(1)
+	}
+}
+
+func (e *Engine) openHybridClientFlow(session *hybrid.Session, request hybrid.Flow) {
+	if request.ID == 0 || request.Target == "" {
+		e.stats.Rejected.Add(1)
+		return
+	}
+	remote, err := net.ResolveUDPAddr("udp", request.Target)
+	if err != nil {
+		e.stats.Rejected.Add(1)
+		return
+	}
+	conn, err := net.DialUDP("udp", nil, remote)
+	if err != nil {
+		e.stats.Rejected.Add(1)
+		return
+	}
+	flow := &hybridClientFlow{conn: conn, session: session}
+	flow.last.Store(time.Now().UnixNano())
+	e.hybridFlowsMu.Lock()
+	if len(e.hybridClientFlows) >= e.cfg.Hybrid.MaxUDPFlows {
+		e.hybridFlowsMu.Unlock()
+		conn.Close()
+		e.stats.Rejected.Add(1)
+		return
+	}
+	if old := e.hybridClientFlows[request.ID]; old != nil {
+		old.conn.Close()
+	}
+	e.hybridClientFlows[request.ID] = flow
+	e.hybridFlowsMu.Unlock()
+	e.launch(func() {
+		defer func() {
+			conn.Close()
+			e.hybridFlowsMu.Lock()
+			if e.hybridClientFlows[request.ID] == flow {
+				delete(e.hybridClientFlows, request.ID)
+			}
+			e.hybridFlowsMu.Unlock()
+		}()
+		buffer := make([]byte, 65507)
+		for {
+			_ = conn.SetReadDeadline(time.Now().Add(time.Duration(e.cfg.UDP.PeerIdleTimeout) * time.Second))
+			n, readErr := conn.Read(buffer)
+			if readErr != nil {
+				return
+			}
+			flow.last.Store(time.Now().UnixNano())
+			if sendErr := session.Send(request.ID, buffer[:n]); sendErr != nil {
+				e.stats.Rejected.Add(1)
+				return
+			}
+			e.stats.Bytes.Add(uint64(n))
+		}
+	})
+}
+
+func (e *Engine) writeHybridClientFlow(session *hybrid.Session, id uint64, payload []byte) {
+	e.hybridFlowsMu.Lock()
+	flow := e.hybridClientFlows[id]
+	e.hybridFlowsMu.Unlock()
+	if flow == nil || flow.session != session {
+		e.stats.Rejected.Add(1)
+		return
+	}
+	if _, err := flow.conn.Write(payload); err != nil {
+		e.stats.Rejected.Add(1)
+		return
+	}
+	flow.last.Store(time.Now().UnixNano())
+	e.stats.Bytes.Add(uint64(len(payload)))
+}
+
+func (e *Engine) closeHybridClientFlows(session *hybrid.Session) {
+	var closing []*hybridClientFlow
+	e.hybridFlowsMu.Lock()
+	for id, flow := range e.hybridClientFlows {
+		if flow.session == session {
+			delete(e.hybridClientFlows, id)
+			closing = append(closing, flow)
+		}
+	}
+	e.hybridFlowsMu.Unlock()
+	for _, flow := range closing {
+		_ = flow.conn.Close()
+	}
+}
+
+func (e *Engine) removeHybridServerFlow(flow *hybridServerFlow) {
+	e.hybridFlowsMu.Lock()
+	if e.hybridServerFlows[flow.id] == flow {
+		delete(e.hybridServerFlows, flow.id)
+	}
+	e.hybridFlowsMu.Unlock()
+	flow.mu.Lock()
+	if flow.fallback != nil {
+		_ = flow.fallback.Close()
+		flow.fallback = nil
+	}
+	flow.mu.Unlock()
+}
+
+func (e *Engine) activateHybridFallback(flow *hybridServerFlow, target string) error {
+	if !e.hybridFallbackEnabled() {
+		return errors.New("hybrid UDP path unavailable and TCP fallback is disabled")
+	}
+	conn, err := e.open(command{Kind: "udp", Target: target})
+	if err != nil {
+		return err
+	}
+	flow.fallback = conn
+	flow.session = nil
+	flow.mode = "tcp"
+	e.launch(func() {
+		defer e.release(conn)
+		for {
+			reply, readErr := wire.ReadFrame(conn, 65507)
+			if readErr != nil {
+				return
+			}
+			if _, writeErr := flow.listener.WriteToUDP(reply, flow.source); writeErr != nil {
+				return
+			}
+			flow.last.Store(time.Now().UnixNano())
+			e.stats.Bytes.Add(uint64(len(reply)))
+		}
+	})
+	return nil
+}
+
+func (e *Engine) startHybridUDP(mapping Mapping) error {
+	address, err := net.ResolveUDPAddr("udp", mapping.Bind)
+	if err != nil {
+		return err
+	}
+	listener, err := net.ListenUDP("udp", address)
+	if err != nil {
+		return errors.New("XTCPMUX Hybrid UDP forwarding listener could not start")
+	}
+	e.track(listener)
+	e.launch(func() {
+		flows := make(map[string]*hybridServerFlow)
+		buffer := make([]byte, 65507)
+		for e.ctx.Err() == nil {
+			_ = listener.SetReadDeadline(time.Now().Add(time.Second))
+			n, source, readErr := listener.ReadFromUDP(buffer)
+			if readErr != nil {
+				if netErr, ok := readErr.(net.Error); ok && netErr.Timeout() {
+					now := time.Now().UnixNano()
+					idle := int64(time.Duration(e.cfg.UDP.PeerIdleTimeout) * time.Second)
+					for key, flow := range flows {
+						if now-flow.last.Load() > idle {
+							delete(flows, key)
+							e.removeHybridServerFlow(flow)
+						}
+					}
+					continue
+				}
+				return
+			}
+			key := source.String()
+			flow := flows[key]
+			if flow == nil {
+				if len(flows) >= e.cfg.Hybrid.MaxUDPFlows {
+					e.stats.Rejected.Add(1)
+					continue
+				}
+				id := e.hybridFlowID.Add(1)
+				if id == 0 {
+					id = e.hybridFlowID.Add(1)
+				}
+				flow = &hybridServerFlow{id: id, listener: listener, source: source}
+				flow.last.Store(time.Now().UnixNano())
+				session := e.currentHybridSession()
+				if session != nil && session.Context().Err() == nil {
+					if openErr := session.OpenFlow(e.ctx, id, mapping.Target); openErr == nil {
+						flow.session = session
+						flow.mode = "quic"
+					}
+				}
+				if flow.mode == "" {
+					if fallbackErr := e.activateHybridFallback(flow, mapping.Target); fallbackErr != nil {
+						e.stats.Rejected.Add(1)
+						continue
+					}
+				}
+				flows[key] = flow
+				e.hybridFlowsMu.Lock()
+				e.hybridServerFlows[id] = flow
+				e.hybridFlowsMu.Unlock()
+			}
+			flow.last.Store(time.Now().UnixNano())
+			flow.mu.Lock()
+			if flow.mode == "quic" {
+				if flow.session == nil || flow.session.Context().Err() != nil {
+					if err = e.activateHybridFallback(flow, mapping.Target); err != nil {
+						flow.mu.Unlock()
+						e.stats.Rejected.Add(1)
+						continue
+					}
+				}
+			}
+			if flow.mode == "quic" {
+				err = flow.session.Send(flow.id, buffer[:n])
+			} else if flow.fallback != nil {
+				err = wire.WriteFrame(flow.fallback, buffer[:n])
+			} else {
+				err = net.ErrClosed
+			}
+			flow.mu.Unlock()
+			if err != nil {
+				e.stats.Rejected.Add(1)
+				delete(flows, key)
+				e.removeHybridServerFlow(flow)
+			} else {
+				e.stats.Bytes.Add(uint64(n))
+			}
+		}
+	})
+	return nil
+}
+
 func (e *Engine) runIPX() error {
 	c := e.cfg
 	startErrors := make(chan error, 1)
