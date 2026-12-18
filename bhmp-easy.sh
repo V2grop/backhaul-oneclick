@@ -73,7 +73,7 @@ python3 -I - "$tmp/easy.py" <<'PY'
 import hashlib,sys
 from pathlib import Path
 src=Path(sys.argv[1]).read_bytes()
-if hashlib.sha256(src).hexdigest()!="af10d031df59bf2a43f4b8157569ba5fc73638798d5e4cd742d07518d75b2cc1":
+if hashlib.sha256(src).hexdigest()!="b63627c586a5d26818e85d70245263b5e60353abb72b14b268548db199defcf6":
     sys.exit("BHMP menu checksum mismatch")
 compile(src,"bhmp.py","exec")
 PY
