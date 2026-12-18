@@ -253,7 +253,12 @@ func TestEngineLiveHalfCloseWithSinglePeerAndFlowSlot(t *testing.T) {
 			}
 			got, err := io.ReadAll(conn)
 			if err != nil || !bytes.Equal(got, response) {
-				t.Fatalf("full backend response was lost after request half-close: bytes=%d err=%v", len(got), err)
+				select {
+				case backendErr := <-served:
+					t.Fatalf("full backend response was lost after request half-close: bytes=%d want=%d readErr=%v backendErr=%v", len(got), len(response), err, backendErr)
+				case <-time.After(100 * time.Millisecond):
+					t.Fatalf("full backend response was lost after request half-close: bytes=%d want=%d readErr=%v (backend result pending)", len(got), len(response), err)
+				}
 			}
 			if err := <-served; err != nil {
 				t.Fatal("backend:", err)
