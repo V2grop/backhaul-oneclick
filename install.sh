@@ -6,7 +6,7 @@ BASE_URL="https://github.com/V2grop/backhaul-oneclick/releases/download/v0.2.0-p
 ARCHIVE_NAME="backhaul-multiprotocol-core-v0.2.0-preview.zip"
 EXPECTED_SOURCE_SHA256="b0e3173ee4b8d63663df4e74274fcbf5ef2c7a1daeb74dd5df6fa3bfadbf9761"
 SUMS_NAME="SHA256SUMS-linux.txt"
-INSTALLER_URL="https://raw.githubusercontent.com/V2grop/backhaul-oneclick/970ffb66210fbeeefc5d7626ba382fd2c7f05c52/install-local.sh"
+INSTALLER_URL="https://raw.githubusercontent.com/V2grop/backhaul-oneclick/61481d76fa0d02e4c60e802a28f53c9d385a3041/install-local.sh"
 
 fail(){ printf '\033[1;31m[ERROR]\033[0m %s\n' "$*" >&2; exit 1; }
 info(){ printf '\033[1;36m[INFO]\033[0m %s\n' "$*"; }
