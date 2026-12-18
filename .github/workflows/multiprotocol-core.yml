@@ -28,6 +28,8 @@ jobs:
           bash -n install.sh
           bash -n install-local.sh
           bash -n update-menu.sh
+          grep -Fq 'id -u' update-menu.sh
+          ! grep -Fq 'EUID' update-menu.sh
       - name: Verify installer launches upstream manager menu
         run: grep -F 'exec /usr/local/bin/backhaul-manager menu' install-local.sh
   go-tests:
