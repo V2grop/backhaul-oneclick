@@ -124,6 +124,38 @@ func liveWaitPeers(t *testing.T, addresses []string, engines ...*liveEngineResul
 	t.Fatal("independent peers did not establish an authenticated session")
 }
 
+func liveWaitHybrid(t *testing.T, addresses []string) {
+	t.Helper()
+	transport := &http.Transport{Proxy: nil, DisableKeepAlives: true}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 200 * time.Millisecond}
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		ready := true
+		for _, address := range addresses {
+			response, err := client.Get("http://" + address + "/health")
+			if err != nil {
+				ready = false
+				break
+			}
+			var state struct {
+				HybridReady bool `json:"hybrid_ready"`
+			}
+			err = json.NewDecoder(io.LimitReader(response.Body, 65536)).Decode(&state)
+			response.Body.Close()
+			if err != nil || response.StatusCode != 200 || !state.HybridReady {
+				ready = false
+				break
+			}
+		}
+		if ready {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("authenticated QUIC UDP sidecar did not become ready on both peers")
+}
+
 func liveStop(t *testing.T, cancel context.CancelFunc, engines ...*liveEngineResult) {
 	t.Helper()
 	cancel()
@@ -211,6 +243,83 @@ func TestEngineLiveHalfCloseWithSinglePeerAndFlowSlot(t *testing.T) {
 			liveWaitPeers(t, health, server, client)
 			liveStop(t, cancel, client, server)
 		})
+	}
+}
+
+func TestEngineLiveHybridUDPDatagramAndLargePayload(t *testing.T) {
+	backend, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	served := make(chan error, 1)
+	go func() {
+		buffer := make([]byte, 65507)
+		_ = backend.SetDeadline(time.Now().Add(12 * time.Second))
+		for i := 0; i < 2; i++ {
+			n, source, readErr := backend.ReadFromUDP(buffer)
+			if readErr != nil {
+				served <- readErr
+				return
+			}
+			written, writeErr := backend.WriteToUDP(buffer[:n], source)
+			if writeErr != nil {
+				served <- writeErr
+				return
+			}
+			if written != n {
+				served <- io.ErrShortWrite
+				return
+			}
+		}
+		served <- nil
+	}()
+
+	serverConfig, clientConfig, frontend, health := liveConfigPair(t, "xtcpmux-hybrid", backend.LocalAddr().String(), false)
+	serverConfig.Hybrid.UDPListenAddr = serverConfig.Listener.BindAddr
+	clientConfig.Hybrid.UDPPeerAddr = serverConfig.Listener.BindAddr
+	for _, cfg := range []*config.Config{&serverConfig, &clientConfig} {
+		cfg.Defaults()
+		if err := cfg.Validate(); err != nil {
+			t.Fatal("hybrid fixture configuration:", err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	server := liveRun(t, ctx, serverConfig)
+	client := liveRun(t, ctx, clientConfig)
+	t.Cleanup(func() { liveStop(t, cancel, client, server) })
+	liveWaitPeers(t, health, server, client)
+	liveWaitHybrid(t, health)
+
+	target, err := net.ResolveUDPAddr("udp", frontend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.DialUDP("udp", nil, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
+	payloads := [][]byte{
+		[]byte("small QUIC datagram"),
+		bytes.Repeat([]byte("large-hybrid-udp-"), 300),
+	}
+	for _, payload := range payloads {
+		if _, err := conn.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+		reply := make([]byte, 65507)
+		n, readErr := conn.Read(reply)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if !bytes.Equal(reply[:n], payload) {
+			t.Fatalf("hybrid UDP payload changed: got=%d want=%d", n, len(payload))
+		}
+	}
+	if err := <-served; err != nil {
+		t.Fatal("UDP echo backend:", err)
 	}
 }
 
