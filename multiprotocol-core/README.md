@@ -55,3 +55,8 @@ sh scripts/build.sh
 ```
 
 Go 1.26+ is required by the source module; CI uses Go 1.27.2. Run real two-endpoint benchmarks before using the optimized profiles in production.
+
+
+## Social Browsing preset capacity correction
+
+The BHMP Social Browsing menu preset intentionally uses the same validated XTCPMUX capacity profile as Fast (64 client carrier sessions, 512 streams per session, 32 KiB frames, 4 MiB receive buffer, 512 KiB stream buffer). The earlier 8 x 64 configuration exposed a local ceiling of only 512 streams and was too small for the observed workload. Social Browsing is therefore a Fast-compatible alias, not a separate claim of lower latency or lower CPU use. Apply the profile on both peers. The manager's status may report the underlying Fast tuning profile. The loopback suite includes Social in its standard run; use `python3 tests/mux_loopback.py /path/to/backhaul --capacity` for the optional 30,000-stream local stress test. This does not replace a real two-endpoint network test.
