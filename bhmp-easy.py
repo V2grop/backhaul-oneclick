@@ -401,7 +401,7 @@ class Manager:
             if target.exists():
                 raise ManagerError("Secret file already exists; privately reuse/transfer it instead of overwriting.")
             target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            secret = secrets.token_hex(32) if kind == "token" else base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+            secret = secrets.token_urlsafe(16) if kind == "token" else base64.b64encode(secrets.token_bytes(32)).decode("ascii")
             atomic_bytes(target, (secret + "\n").encode("ascii"), 0o600)
             return target
 
@@ -888,10 +888,9 @@ def peer_state(manager, name, active):
 
 
 def quick_client(manager):
-    import getpass
     if not sys.stdin.isatty():
         raise ManagerError("Use a private interactive terminal.")
-    peer = prompt("X TCP MUX server IP:port or hostname:port")
+    peer = prompt("Iran server IP:port (XTCPMUX)")
     host, sep, port = peer.rpartition(":")
     if not host or not sep or not port.isdigit() or not 1 <= int(port) <= 65535 or any(c.isspace() for c in host):
         raise ManagerError("Expected server IP:port")
@@ -911,9 +910,7 @@ def quick_client(manager):
             raise ManagerError("Different transport already configured. No changes made.")
         if not yes(f"Update token and restart only {name}?"):
             return
-    token = getpass.getpass("Paste the 64-character generated server token (hidden): ").strip()
-    if not re.fullmatch("[a-f0-9]{64}",token):
-        raise ManagerError("Expected the generated server token. No changes made.")
+    token = paste_token()
     if existing:
         rotate_token(manager, name, token)
         if not manager.service("is-active",name):
@@ -925,7 +922,7 @@ def quick_client(manager):
             config = build_config(parser().parse_args(["create", name, "--mode", "client", "--transport", "xtcpmux", "--peer", peer, "--secret-file", str(key), "--pool", "8"]))
             add_health(manager, config)
             manager.create(name,config,start=True)
-    print("Checking for an authenticated session...")
+    print("Client token saved. Checking for an authenticated session...")
     for attempt in range(9):
         result = peer_state(manager,name,manager.service("is-active",name))
         if result.startswith("AUTHENTICATED") or manager.root or attempt == 8:
@@ -1006,48 +1003,56 @@ def _manage_tunnels(manager: Manager) -> None:
             print("Operation failed. Check the tunnel configuration and service logs.", file=sys.stderr)
 
 
-def enter_secret(manager, role, name, kind):
-    import getpass
-    if not sys.stdin.isatty():
-        raise ManagerError("Use an interactive terminal for secret entry.")
-    label = "Token" if kind == "token" else "PSK"
+def show_token(value, label="IRAN SERVER TOKEN"):
+    import shutil
+    if not (sys.stdout.isatty() and sys.stdin.isatty()):
+        print("Use menu 10 in a private terminal to view this token.")
+        return
+    # DECDWL is line-local. Unsupported terminals still get bold bright blue.
+    wide = "\033#6" if shutil.get_terminal_size().columns > 2 * len(value) and os.getenv("TERM") != "dumb" else ""
+    print(f"\n\033[1;94m{label}  |  COPY THIS LINE BELOW\033[0m")
+    print(f"{wide}\033[1;94m{value}\033[0m\n", flush=True)
+
+
+def show_existing(manager):
+    name = _select_tunnel(manager)
+    if name:
+        cfg = read_config(manager.config_path(name))
+        if "listener" not in cfg or "token" not in cfg.get("security", {}):
+            raise ManagerError("Select a server with a token.")
+        show_token(cfg["security"]["token"])
+
+
+def paste_token(kind="token"):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise ManagerError("Use an interactive terminal.")
+    label = "TOKEN" if kind == "token" else "PSK"
     while True:
-        hint = "Enter to generate" if role == "server" else "paste from server"
-        raw = getpass.getpass(f"{label} ({hint}, or absolute file path, Ctrl+C cancels): ").strip()
-        if not raw:
-            if role == "server":
-                return manager.generate_secret(name, kind), True
-            print("Paste the server secret. A different random secret cannot connect.")
-            continue
-        if raw.startswith("/") and (kind == "token" or len(raw) != 44):
-            if len(raw) > 255 or not Path(raw).is_file():
-                print("File not found. Paste the token directly or enter an existing path.")
-                continue
-            read_secret(Path(raw), kind)
-            return Path(raw), False
-        if not raw.isascii() or not raw.isprintable() or len(raw) > 512:
-            print("Use printable ASCII, up to 512 characters.")
-            continue
-        with tempfile.TemporaryDirectory() as temp:
-            candidate = Path(temp) / "input"
-            atomic_bytes(candidate, raw.encode("ascii"), 0o600)
+        value = input(f"\033[1;94mPASTE IRAN SERVER {label} HERE (visible) > \033[0m").strip()
+        if kind == "token":
+            valid = bool(re.fullmatch(r"[A-Za-z0-9_-]{22}|[a-f0-9]{64}", value))
+        else:
             try:
-                read_secret(candidate, kind)
-            except ManagerError as error:
-                print(error)
-                continue
-        with manager.lock():
-            dest = manager.path(f"/etc/bhmp/secrets/{name}.{kind}")
-            if dest.exists():
-                raise ManagerError("Secret file exists. Retry with a new tunnel ID.")
-            dest.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-            atomic_bytes(dest, (raw + "\n").encode("ascii"), 0o600)
-            return dest, False
+                valid = len(base64.b64decode(value, validate=True)) == 32
+            except (ValueError, base64.binascii.Error):
+                valid = False
+        if valid:
+            print(f"\033[1;32m{label} RECEIVED | {len(value)} characters\033[0m")
+            return value
+        print("Paste the complete generated value, or Ctrl+C to cancel.")
 
 
-def offer_copy(value):
-    if prompt("Show secret now to copy privately? Do not share screenshots (y/n)", "n").lower() in ("y","yes"):
-        print(value)
+def enter_secret(manager, role, name, kind):
+    if role == "server":
+        return manager.generate_secret(name, kind), True
+    raw = paste_token(kind)
+    with manager.lock():
+        dest = manager.path(f"/etc/bhmp/secrets/{name}.{kind}")
+        if dest.exists():
+            raise ManagerError("Secret file exists. Retry with a new tunnel ID.")
+        dest.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        atomic_bytes(dest, (raw + "\n").encode("ascii"), 0o600)
+        return dest, False
 
 
 def rotate_token(manager, name=None, supplied=None):
@@ -1071,7 +1076,7 @@ def rotate_token(manager, name=None, supplied=None):
         dest.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         previous = target.read_bytes()
         add_health(manager, config)
-        new = supplied or secrets.token_hex(32)
+        new = supplied or secrets.token_urlsafe(16)
         config["security"]["token"] = new
         content = config_bytes(config)
         with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
@@ -1107,11 +1112,12 @@ def rotate_token(manager, name=None, supplied=None):
     if not active:
         print("Server is stopped. Use menu 2 to start it.")
     print(f"New token saved in {dest}. Update the peer.")
-    offer_copy(new)
+    show_token(new)
 
 
 def _configure_tunnel(manager: Manager) -> None:
     print("\n=== Configure a New Tunnel ===")
+    print("New tunnels start automatically. Tokens are visible on screen.")
     print("1) Server (Iran side)")
     print("2) Client (remote side)")
     role_choice = prompt("Select role [1/2]", "1")
@@ -1140,20 +1146,13 @@ def _configure_tunnel(manager: Manager) -> None:
             raise ManagerError("Invalid tunnel port.")
         argv += ["--listen", listen]
     else:
-        peer = prompt("Server address [IP:Port or Domain:Port]")
+        peer = prompt("Iran server IP:port or hostname:port")
         if ":" not in peer:
             raise ManagerError("Server address must include a port.")
         port_text = peer.rsplit(":", 1)[-1]
         if not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
             raise ManagerError("Invalid server port.")
         argv += ["--peer", peer]
-        bound = prompt("Assigned local source IP; empty uses routing default")
-        if bound:
-            argv += ["--source-bind", bound]
-        if transport in ("ws", "wss", "wsmux", "wssmux", "xwsmux", "anytls"):
-            edge = prompt("Optional Edge IP/Domain")
-            if edge:
-                argv += ["--edge", edge]
 
     # IDs are generated from the role and port; users never need to invent one.
     base_name = f"{role}-{int(port_text)}"
@@ -1165,10 +1164,7 @@ def _configure_tunnel(manager: Manager) -> None:
         suffix += 1
     argv.insert(1, name)
 
-    pool = prompt("Connection pool", "8")
-    if not pool.isdigit() or not 1 <= int(pool) <= 128:
-        raise ManagerError("Connection pool must be between 1 and 128.")
-    argv += ["--pool", pool]
+    argv += ["--pool", "8"]
 
     if transport == "tun":
         encapsulation = prompt("TUN encapsulation [tcp/ipx]", "tcp")
@@ -1187,11 +1183,6 @@ def _configure_tunnel(manager: Manager) -> None:
             argv += ["--ports", ports_value]
         elif transport != "tun":
             raise ManagerError("At least one forwarded port is required for server mode.")
-        if transport in ("tcp", "tcpmux", "xtcpmux", "wsmux", "wssmux", "xwsmux"):
-            if prompt("Enable Proxy Protocol? y/n", "n").lower() == "y":
-                argv.append("--proxy-protocol")
-        if transport == "tcp" and prompt("Forward UDP over TCP? y/n", "n").lower() == "y":
-            argv.append("--accept-udp")
 
     if transport == "tun":
         if encapsulation == "ipx":
@@ -1235,12 +1226,13 @@ def _configure_tunnel(manager: Manager) -> None:
     argv += ["--secret-file", str(secret_path)]
     config = build_config(parser().parse_args(argv))
     add_health(manager, config)
-    start_now = prompt("Start and enable this tunnel now? y/n", "y").lower() == "y"
-    manager.create(name, config, start=start_now)
+    manager.create(name, config, start=True)
     print(f"\nTunnel created: {name}")
     if generated:
         print(f"Saved in {secret_path}")
-        offer_copy(read_secret(secret_path, kind))
+        show_token(read_secret(secret_path, kind), "IRAN SERVER " + kind.upper())
+    else:
+        print("Client credentials saved.")
     print(peer_state(manager,name,manager.service("is-active",name)))
 
 
@@ -1414,7 +1406,7 @@ def _remove_core(manager):
 
 
 def wizard(manager: Manager) -> None:
-    print(f"BHMP EASY 2 - ISOLATED BACKHAUL MANAGER - {CHANNEL}")
+    print(f"BHMP EASY 3 - ISOLATED BACKHAUL MANAGER - {CHANNEL}")
     print("Independent multi-protocol core")
     while True:
         print("\n1) Configure a new tunnel")
@@ -1426,8 +1418,9 @@ def wizard(manager: Manager) -> None:
         print("7) Generate replacement server token")
         print("8) Quick XTCPMUX client: connect or update token")
         print("9) Delete one tunnel")
+        print("10) Show existing Iran server token")
         print("0) Exit")
-        choice = prompt("Select [0-9]", "0")
+        choice = prompt("Select [0-10]", "0")
         try:
             if choice == "0":
                 return
@@ -1443,6 +1436,8 @@ def wizard(manager: Manager) -> None:
                 _diagnostics(manager)
             elif choice == "8":
                 quick_client(manager)
+            elif choice == "10":
+                show_existing(manager)
             elif choice == "9":
                 name = _select_tunnel(manager)
                 if name:
