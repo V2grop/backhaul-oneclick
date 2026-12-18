@@ -33,7 +33,7 @@ const handshakeSlots = 64
 
 func validate(o Options) error {
 	switch o.Kind {
-	case "tcp", "tcpmux", "xtcpmux", "ws", "wss", "wsmux", "wssmux", "xwsmux", "anytls", "tun":
+	case "tcp", "tcpmux", "xtcpmux", "xtcpmux-hybrid", "ws", "wss", "wsmux", "wssmux", "xwsmux", "anytls", "tun":
 	default:
 		return errors.New("unsupported carrier")
 	}
