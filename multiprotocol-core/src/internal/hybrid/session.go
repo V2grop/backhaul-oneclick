@@ -192,16 +192,22 @@ func (l *Listener) Close() error {
 }
 
 func (l *Listener) Accept(ctx context.Context) (*Session, error) {
-	conn, err := l.inner.Accept(ctx)
-	if err != nil {
-		return nil, err
+	for {
+		conn, err := l.inner.Accept(ctx)
+		if err != nil {
+			return nil, err
+		}
+		session := &Session{conn: conn}
+		if err = session.authenticate(ctx, l.token, true); err != nil {
+			_ = conn.CloseWithError(1, "hybrid authentication failed")
+			// A rejected peer must not terminate the listener's accept loop.
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			continue
+		}
+		return session, nil
 	}
-	session := &Session{conn: conn}
-	if err = session.authenticate(ctx, l.token, true); err != nil {
-		_ = conn.CloseWithError(1, "hybrid authentication failed")
-		return nil, err
-	}
-	return session, nil
 }
 
 func Dial(ctx context.Context, addr, token string, keepAlive time.Duration) (*Session, error) {
