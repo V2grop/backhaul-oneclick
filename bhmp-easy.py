@@ -466,14 +466,7 @@ class Manager:
             if action in ("start", "restart"):
                 self.validate_config(self.config_path(name))
             if action == "delete":
-                self.service("stop", name)
-                self.service("disable", name)
-                for target in (self.config_path(name), self.service_path(name)):
-                    with contextlib.suppress(FileNotFoundError):
-                        target.unlink()
-                del state["tunnels"][name]
-                self.save_state(state)
-                self.service("daemon-reload")
+                delete_locked(self, state, name)
             else:
                 if action == "start":
                     self.service("enable", name)
@@ -842,6 +835,105 @@ def prompt(label: str, default: str = "") -> str:
     return input(label + (f" [{default}]" if default else "") + ": ").strip() or default
 
 
+def add_health(manager, config):
+    import socket
+    if config["transport"]["type"] == "tun" or config.get("tun", {}).get("health_port"):
+        return
+    used = set()
+    for other in manager.state()["tunnels"]:
+        path = manager.config_path(other)
+        if path.is_file():
+            used.add(read_config(path).get("tun", {}).get("health_port"))
+    if "listener" in config:
+        used.add(int(config["listener"]["bind_addr"].rsplit(":",1)[-1]))
+    for mapping in config.get("ports", {}).get("mapping", []):
+        bounds = re.split("[=:]", mapping)[0].split("-")
+        used.update(range(int(bounds[0]), int(bounds[-1])+1))
+    for port in range(19081, 19337):
+        if port in used:
+            continue
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1",port))
+            except OSError:
+                continue
+        config["tun"] = {"health_port":port}
+        return
+    raise ManagerError("No available loopback health port.")
+
+
+def peer_state(manager, name, active):
+    if not active:
+        return "STOPPED"
+    cfg = read_config(manager.config_path(name))
+    if cfg["transport"]["type"] == "tun":
+        return "SERVICE UP | TUN peer unverified"
+    if not cfg.get("tun", {}).get("health_port"):
+        return "SERVICE UP | session unknown (legacy config)"
+    if manager.root:
+        return "SIMULATED"
+    try:
+        report = manager.health(name)
+        if report.get("channel") != "ir_spoof" or not report.get("ready"):
+            return "SERVICE UP | core not ready"
+        count = int(report["sessions"])
+        rejected = int(report["rejected"])
+        if count > 0:
+            return f"AUTHENTICATED | sessions={count} streams={int(report['streams'])}"
+        if rejected:
+            return f"NO SESSION | rejected={rejected} (check token and transport)"
+        return "NO SESSION | waiting for peer" if "listener" in cfg else "NO SESSION | check server address, listener and network"
+    except (KeyError, ValueError, OSError, TypeError, ManagerError):
+        return "SERVICE UP | health unavailable"
+
+
+def quick_client(manager):
+    import getpass
+    if not sys.stdin.isatty():
+        raise ManagerError("Use a private interactive terminal.")
+    peer = prompt("X TCP MUX server IP:port or hostname:port")
+    host, sep, port = peer.rpartition(":")
+    if not host or not sep or not port.isdigit() or not 1 <= int(port) <= 65535 or any(c.isspace() for c in host):
+        raise ManagerError("Expected server IP:port")
+    name = f"client-{int(port)}"
+    for entry in manager.status():
+        config = read_config(manager.config_path(entry["id"]))
+        if config.get("dialer", {}).get("remote_addr") == peer:
+            name = entry["id"]
+            break
+    else:
+        if name in manager.state()["tunnels"]:
+            raise ManagerError("Another client uses this ID. Use custom setup (1).")
+    existing = name in manager.state()["tunnels"]
+    if existing:
+        cfg = read_config(manager.config_path(name))
+        if cfg["transport"]["type"] != "xtcpmux":
+            raise ManagerError("Different transport already configured. No changes made.")
+        if not yes(f"Update token and restart only {name}?"):
+            return
+    token = getpass.getpass("Paste the 64-character generated server token (hidden): ").strip()
+    if not re.fullmatch("[a-f0-9]{64}",token):
+        raise ManagerError("Expected the generated server token. No changes made.")
+    if existing:
+        rotate_token(manager, name, token)
+        if not manager.service("is-active",name):
+            manager.action("start", name)
+    else:
+        with tempfile.TemporaryDirectory() as temp:
+            key = Path(temp)/"key"
+            atomic_bytes(key, token.encode(), 0o600)
+            config = build_config(parser().parse_args(["create", name, "--mode", "client", "--transport", "xtcpmux", "--peer", peer, "--secret-file", str(key), "--pool", "8"]))
+            add_health(manager, config)
+            manager.create(name,config,start=True)
+    print("Checking for an authenticated session...")
+    for attempt in range(9):
+        result = peer_state(manager,name,manager.service("is-active",name))
+        if result.startswith("AUTHENTICATED") or manager.root or attempt == 8:
+            break
+        time.sleep(1)
+    print(name, result)
+
+
 def _show_tunnel_status(manager: Manager) -> list[dict]:
     tunnels = manager.status()
     print("\n=== Tunnel Status ===")
@@ -849,7 +941,7 @@ def _show_tunnel_status(manager: Manager) -> list[dict]:
         print("No Backhaul tunnels have been configured.")
         return tunnels
     for index, item in enumerate(tunnels, 1):
-        state = "Running" if item["active"] else "Stopped"
+        state = peer_state(manager, item["id"], item["active"])
         print(f"{index}) {item['id']:<28} {state}")
     return tunnels
 
@@ -904,9 +996,8 @@ def _manage_tunnels(manager: Manager) -> None:
                     raise ManagerError("Unknown source operation.")
                 print("Source settings updated.")
             elif action == "6":
-                if prompt(f"Delete {name}? Type YES to confirm", "") == "YES":
-                    manager.action("delete", name)
-                    print("Tunnel deleted.")
+                remove_one(manager, name)
+                return
             else:
                 print("Invalid selection.")
         except ManagerError as error:
@@ -955,22 +1046,23 @@ def enter_secret(manager, role, name, kind):
 
 
 def offer_copy(value):
-    if prompt("Show secret now to copy privately? Do not share screenshots (y/n)", "n").lower() == "y":
+    if prompt("Show secret now to copy privately? Do not share screenshots (y/n)", "n").lower() in ("y","yes"):
         print(value)
 
 
-def rotate_token(manager):
-    name = _select_tunnel(manager)
+def rotate_token(manager, name=None, supplied=None):
+    if name is None:
+        name = _select_tunnel(manager)
     if not name:
         return
-    if prompt("Replace server token and restart this tunnel if active? (y/n)", "n").lower() != "y":
+    if supplied is None and not yes("Replace server token and restart this tunnel if active?"):
         return
     with manager.lock():
         state = manager.state()
         manager.owned(name, state)
         target = manager.config_path(name)
         config = read_config(target)
-        if "listener" not in config or "token" not in config.get("security", {}):
+        if ("listener" if supplied is None else "dialer") not in config or "token" not in config.get("security", {}):
             raise ManagerError("Select a server tunnel using token authentication.")
         dest = manager.path(f"/etc/bhmp/secrets/{name}.token")
         old = dest.read_bytes() if dest.exists() else None
@@ -978,7 +1070,8 @@ def rotate_token(manager):
             raise ManagerError("The saved token differs from this tunnel. Refusing to overwrite it.")
         dest.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         previous = target.read_bytes()
-        new = secrets.token_hex(32)
+        add_health(manager, config)
+        new = supplied or secrets.token_hex(32)
         config["security"]["token"] = new
         content = config_bytes(config)
         with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
@@ -1009,6 +1102,10 @@ def rotate_token(manager):
             if active:
                 manager.start_service(name)
             raise
+    if supplied is not None:
+        return
+    if not active:
+        print("Server is stopped. Use menu 2 to start it.")
     print(f"New token saved in {dest}. Update the peer.")
     offer_copy(new)
 
@@ -1082,11 +1179,7 @@ def _configure_tunnel(manager: Manager) -> None:
     else:
         kind = "token"
 
-    secret_path, generated = enter_secret(manager, role, name, kind)
-    argv += ["--secret-file", str(secret_path)]
-    if generated:
-        print(f"Saved in {secret_path}")
-        offer_copy(read_secret(secret_path, kind))
+
 
     if role == "server":
         ports_value = prompt("Forwarded ports (example: 443 or 2444=443; empty for TUN only)")
@@ -1131,11 +1224,24 @@ def _configure_tunnel(manager: Manager) -> None:
             if ca:
                 argv += ["--ca", ca]
 
+    if role == "server" and transport != "tun":
+        for other in existing:
+            cfg = read_config(manager.config_path(other))
+            if cfg.get("listener", {}).get("bind_addr","").rsplit(":",1)[-1] == port_text:
+                raise ManagerError(f"Port already configured by {other}. Use 2 to manage or 7 to replace the token.")
+        if not manager.root:
+            check_resources({"listener":{"bind_addr":listen},"ports":{"mapping":ports(ports_value)}})
+    secret_path, generated = enter_secret(manager, role, name, kind)
+    argv += ["--secret-file", str(secret_path)]
     config = build_config(parser().parse_args(argv))
+    add_health(manager, config)
     start_now = prompt("Start and enable this tunnel now? y/n", "y").lower() == "y"
     manager.create(name, config, start=start_now)
     print(f"\nTunnel created: {name}")
-    print("Use the same secret and transport on both sides.")
+    if generated:
+        print(f"Saved in {secret_path}")
+        offer_copy(read_secret(secret_path, kind))
+    print(peer_state(manager,name,manager.service("is-active",name)))
 
 
 def _update_core(manager: Manager) -> None:
@@ -1176,51 +1282,139 @@ def _diagnostics(manager: Manager) -> None:
     except (ManagerError, OSError):
         print("Backhaul core could not be verified.", file=sys.stderr)
     _show_tunnel_status(manager)
-    print("\nFor detailed service logs, use Tunnel management.")
+    client = False
+    for entry in manager.status():
+        name = entry["id"]
+        cfg = read_config(manager.config_path(name))
+        client |= "dialer" in cfg
+        print(name, cfg["transport"]["type"])
+        if "listener" in cfg:
+            print("  Tunnel port:",cfg["listener"]["bind_addr"].rsplit(":",1)[-1])
+            print("  Forwarding:", ", ".join(cfg.get("ports",{}).get("mapping",[])))
+        elif "dialer" in cfg:
+            print("  Remote port:",cfg["dialer"]["remote_addr"].rsplit(":",1)[-1])
+    if client and not manager.root:
+        local = prompt("Check local target TCP port on 127.0.0.1 (Enter to skip)")
+        if local:
+            if not local.isdigit() or not 1 <= int(local) <= 65535:
+                raise ManagerError("Enter a valid target port.")
+            import socket
+            try:
+                with socket.create_connection(("127.0.0.1", int(local)), timeout=2):
+                    print(f"Local target {local} accepts TCP.")
+            except OSError:
+                print(f"Local target 127.0.0.1:{local} unreachable. Check the application or port mapping.")
+    print("An authenticated session does not verify the application behind the forwarded port.")
 
 
-def _remove_core(manager: Manager) -> None:
-    if prompt("This removes all managed tunnels and the Backhaul core. Type REMOVE to confirm", "") != "REMOVE":
-        print("Removal cancelled.")
-        return
-    state = manager.state()
-    if set(state.get("manager_files", {})) != set(manager.manager_payloads()):
-        raise ManagerError("Unexpected files in BHMP registry; removal cancelled.")
-    manager_files = []
-    for logical, expected in state.get("manager_files", {}).items():
-        target = manager.path(logical)
-        if target.exists():
-            safe_file(target)
-            if digest(target) != expected:
-                raise ManagerError(f"Refusing to remove a modified manager file: {logical}")
-            manager_files.append(target)
-    core_exists = manager.binary.exists()
-    if core_exists:
-        safe_file(manager.binary)
-        if not state.get("core_sha256") or digest(manager.binary) != state["core_sha256"]:
-            raise ManagerError("Refusing to remove an unrecognized or modified core binary.")
-    lock_path = manager.path("/var/lib/bhmp/lock")
-    if lock_path.exists():
-        safe_file(lock_path)
-    if manager.state_path.exists():
-        safe_file(manager.state_path)
+def yes(label):
+    return prompt(label + " [y/yes or Enter to cancel]", "n").strip().lower() in ("y", "yes")
 
-    for name in list(state["tunnels"]):
-        manager.action("delete", name)
-    for target in manager_files:
-        target.unlink()
-    if core_exists:
-        manager.binary.unlink()
-    if manager.state_path.exists():
-        manager.state_path.unlink()
-    if lock_path.exists():
-        lock_path.unlink()
-    print("Backhaul core and manager-owned tunnels removed.")
-    print("Legacy installations were left untouched.")
+
+def private_files(manager, name=None):
+    folder = manager.path("/etc/bhmp/secrets")
+    if not folder.is_dir():
+        return []
+    result = []
+    for path in sorted(folder.iterdir()):
+        stem, ext = path.stem, path.suffix
+        if not ID_RE.fullmatch(stem) or ext not in (".token", ".psk"):
+            continue
+        if name is not None and stem != name:
+            continue
+        if path.is_symlink() or not path.is_file():
+            continue
+        if path.stat().st_uid != os.geteuid() or path.stat().st_nlink != 1:
+            continue
+        try:
+            value = read_secret(path, ext[1:])
+        except (ManagerError, OSError):
+            continue
+        if name is not None:
+            cfg = manager.config_path(name)
+            if not cfg.exists() or read_config(cfg)["security"].get(ext[1:]) != value:
+                continue
+        result.append(path)
+    return result
+
+
+def delete_locked(manager, state, name):
+    manager.owned(name, state, missing_ok=True)
+    unit = manager.service_path(name)
+    config = manager.config_path(name)
+    keys = private_files(manager, name)
+    if unit.exists():
+        manager.service("stop", name)
+        manager.service("disable", name)
+    elif not manager.root and not manager.openrc() and manager.service("is-active", name):
+        raise ManagerError("Active service has no managed unit. Restore it before deletion.")
+    for path in keys + [config, unit]:
+        path.unlink(missing_ok=True)
+    del state["tunnels"][name]
+    manager.save_state(state)
+    manager.service("daemon-reload")
+
+
+def remove_one(manager, name):
+    with manager.lock():
+        state = manager.state()
+        manager.owned(name, state)
+        print(f"Delete BHMP tunnel {name} on this host only:")
+        for path in [manager.service_path(name), manager.config_path(name)] + private_files(manager, name):
+            print("  ", path)
+        if not yes("Stop and delete this tunnel?"):
+            print("Cancelled.")
+            return
+        delete_locked(manager, state, name)
+        print(f"Deleted {name}.")
+
+
+def _remove_core(manager):
+    lock = manager.path("/var/lib/bhmp/lock")
+    with manager.lock():
+        state = manager.state()
+        registry = state["manager_files"]
+        if set(registry) != set(manager.manager_payloads()):
+            raise ManagerError("Unrecognized registry. Nothing removed.")
+        files = []
+        for logical, expected in [("/usr/local/bin/bhmp-core", state.get("core_sha256")), *registry.items()]:
+            path = manager.path(logical)
+            if path.exists():
+                safe_file(path)
+                if digest(path) != expected:
+                    raise ManagerError(f"Modified file preserved: {logical}. Removal cancelled.")
+                files.append(path)
+        names = sorted(state["tunnels"])
+        print("\nUNINSTALL BHMP on THIS HOST. No other Backhaul installations are selected.")
+        for name in names:
+            manager.owned(name, state)
+            print(f"  {name}: {manager.service_path(name)} + {manager.config_path(name)}")
+        keys = private_files(manager)
+        installer = manager.root / "root/bhmp-easy.sh" if manager.root else Path("/root/bhmp-easy.sh")
+        if not installer.parent.is_symlink() and not installer.is_symlink() and installer.is_file() and digest(installer) == "984d0479a223b4e4d574bd8af3adfb7996df3b63b41527417a2cf8e7d9612403":
+            files.append(installer)
+        for path in keys + files + [manager.state_path, lock]:
+            print("  ", path)
+        print(f"{len(names)} tunnels, {len(keys)} private files including unused tokens. No undo.")
+        if not yes("Stop all BHMP services and permanently remove the listed files?"):
+            print("Cancelled.")
+            return
+        for name in names:
+            delete_locked(manager, state, name)
+        for path in keys + files + [manager.state_path, lock]:
+            path.unlink(missing_ok=True)
+    for logical in ("/etc/bhmp/secrets", "/etc/bhmp", "/var/lib/bhmp"):
+        folder = manager.path(logical)
+        if folder.exists():
+            try:
+                folder.rmdir()
+            except OSError:
+                print(f"Kept directory with remaining files: {logical}")
+    print("BHMP removed from this host. Other installations and system logs were preserved.")
 
 
 def wizard(manager: Manager) -> None:
-    print(f"BHMP EASY - ISOLATED BACKHAUL MANAGER - {CHANNEL}")
+    print(f"BHMP EASY 2 - ISOLATED BACKHAUL MANAGER - {CHANNEL}")
     print("Independent multi-protocol core")
     while True:
         print("\n1) Configure a new tunnel")
@@ -1228,10 +1422,12 @@ def wizard(manager: Manager) -> None:
         print("3) Check all tunnel statuses")
         print("4) Update Backhaul Core")
         print("5) Diagnostics")
-        print("6) Remove BHMP only")
+        print("6) Uninstall BHMP and all its tunnels on this host")
         print("7) Generate replacement server token")
+        print("8) Quick XTCPMUX client: connect or update token")
+        print("9) Delete one tunnel")
         print("0) Exit")
-        choice = prompt("Select [0-7]", "0")
+        choice = prompt("Select [0-9]", "0")
         try:
             if choice == "0":
                 return
@@ -1245,6 +1441,12 @@ def wizard(manager: Manager) -> None:
                 _update_core(manager)
             elif choice == "5":
                 _diagnostics(manager)
+            elif choice == "8":
+                quick_client(manager)
+            elif choice == "9":
+                name = _select_tunnel(manager)
+                if name:
+                    remove_one(manager, name)
             elif choice == "7":
                 rotate_token(manager)
             elif choice == "6":
