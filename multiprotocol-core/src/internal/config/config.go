@@ -100,6 +100,14 @@ type UDP struct {
 	PeerIdleTimeout int `toml:"peer_idle_timeout_s" json:"peer_idle_timeout_s"`
 	WriteTimeoutMS  int `toml:"write_timeout_ms" json:"write_timeout_ms"`
 }
+
+type Hybrid struct {
+	UDPListenAddr      string `toml:"udp_listen_addr" json:"udp_listen_addr"`
+	UDPPeerAddr        string `toml:"udp_peer_addr" json:"udp_peer_addr"`
+	Fallback           *bool  `toml:"udp_fallback" json:"udp_fallback"`
+	MaxUDPFlows        int    `toml:"max_udp_flows" json:"max_udp_flows"`
+	MaxDatagramPayload int    `toml:"max_datagram_payload" json:"max_datagram_payload"`
+}
 type IPX struct {
 	Mode         string `toml:"mode" json:"mode"`
 	Profile      string `toml:"profile" json:"profile"`
@@ -129,6 +137,7 @@ type Config struct {
 	Logging   Logging   `toml:"logging" json:"logging"`
 	Ports     Ports     `toml:"ports" json:"ports"`
 	UDP       UDP       `toml:"accept_udp" json:"accept_udp"`
+	Hybrid    Hybrid    `toml:"hybrid" json:"hybrid"`
 	IPX       IPX       `toml:"ipx" json:"ipx"`
 }
 
@@ -263,6 +272,30 @@ func (c *Config) Defaults() {
 	if c.UDP.WriteTimeoutMS == 0 {
 		c.UDP.WriteTimeoutMS = 3
 	}
+	if c.Transport.Type == "xtcpmux-hybrid" {
+		if c.Hybrid.UDPListenAddr == "" && c.Server() {
+			addresses := c.ListenAddresses()
+			if len(addresses) > 0 {
+				c.Hybrid.UDPListenAddr = addresses[0]
+			}
+		}
+		if c.Hybrid.UDPPeerAddr == "" && !c.Server() {
+			addresses := c.PeerAddresses()
+			if len(addresses) > 0 {
+				c.Hybrid.UDPPeerAddr = addresses[0]
+			}
+		}
+		if c.Hybrid.Fallback == nil {
+			fallback := true
+			c.Hybrid.Fallback = &fallback
+		}
+		if c.Hybrid.MaxUDPFlows == 0 {
+			c.Hybrid.MaxUDPFlows = 4096
+		}
+		if c.Hybrid.MaxDatagramPayload == 0 {
+			c.Hybrid.MaxDatagramPayload = 1100
+		}
+	}
 	if c.TUN.Name == "" {
 		c.TUN.Name = "backhaul"
 	}
@@ -304,7 +337,7 @@ func (c Config) Server() bool {
 func (c Config) Encrypted() bool {
 	return c.Security.EnableEncryption == nil || *c.Security.EnableEncryption
 }
-func (c Config) Multiplexed() bool { return strings.HasSuffix(c.Transport.Type, "mux") }
+func (c Config) Multiplexed() bool { return strings.HasSuffix(c.Transport.Type, "mux") || c.Transport.Type == "xtcpmux-hybrid" }
 func (c Config) ListenAddresses() []string {
 	r := append([]string{}, c.Listener.BindAddrs...)
 	if c.Listener.BindAddr != "" {
@@ -345,7 +378,7 @@ func validEndpoint(s string) error {
 }
 func (c Config) Validate() error {
 	switch c.Transport.Type {
-	case "tcp", "tcpmux", "xtcpmux", "ws", "wss", "wsmux", "wssmux", "xwsmux", "anytls", "tun":
+	case "tcp", "tcpmux", "xtcpmux", "xtcpmux-hybrid", "ws", "wss", "wsmux", "wssmux", "xwsmux", "anytls", "tun":
 	default:
 		return errors.New("unsupported transport")
 	}
@@ -393,6 +426,27 @@ func (c Config) Validate() error {
 	}
 	if c.UDP.RingSize < 1 || c.UDP.RingSize > 4096 || c.UDP.FrameSize < 512 || c.UDP.FrameSize > 65535 || c.UDP.WriteTimeoutMS < 1 || c.UDP.WriteTimeoutMS > 300000 {
 		return errors.New("UDP queue, buffer or write timeout exceeds bounds")
+	}
+	if c.Transport.Type == "xtcpmux-hybrid" {
+		if c.IsIPX() || c.Transport.AcceptUDP {
+			return errors.New("XTCPMUX Hybrid uses its QUIC UDP path; IPX and accept_udp are separate modes")
+		}
+		if c.Hybrid.Fallback == nil {
+			return errors.New("hybrid fallback policy is missing")
+		}
+		if c.Hybrid.MaxUDPFlows < 1 || c.Hybrid.MaxUDPFlows > 65536 {
+			return errors.New("hybrid max_udp_flows must be within 1..65536")
+		}
+		if c.Hybrid.MaxDatagramPayload < 256 || c.Hybrid.MaxDatagramPayload > 1100 {
+			return errors.New("hybrid max_datagram_payload must be within 256..1100")
+		}
+		if c.Server() {
+			if len(c.ListenAddresses()) != 1 || validEndpoint(c.Hybrid.UDPListenAddr) != nil {
+				return errors.New("XTCPMUX Hybrid server requires one valid hybrid.udp_listen_addr")
+			}
+		} else if len(c.PeerAddresses()) != 1 || validEndpoint(c.Hybrid.UDPPeerAddr) != nil {
+			return errors.New("XTCPMUX Hybrid client requires one valid hybrid.udp_peer_addr")
+		}
 	}
 	if c.Mux.StreamOpenTimeout < 1 || c.Mux.StreamOpenTimeout > 60 {
 		return errors.New("SMUX stream-open timeout must be within 1..60 seconds")
