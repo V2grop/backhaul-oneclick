@@ -1509,7 +1509,7 @@ def tune_mux(cfg, profile, pool, adaptive=False):
     if not cfg["transport"]["type"].endswith("mux") or "mux" not in cfg:
         raise ManagerError("This setting requires a MUX tunnel.")
     if profile not in MUX_PROFILES or not 1 <= pool <= 128:
-        raise ManagerError("Choose Game or Fast and 1-128 sessions.")
+        raise ManagerError("Choose Game, Fast or Social and 1-128 sessions.")
     _, per, frame, rx, stream, tuning, buffers = MUX_PROFILES[profile]
     maximum = min(pool * per, 32768)
     # Only the client creates carrier sessions. The server accepts them.
@@ -1521,7 +1521,7 @@ def tune_mux(cfg, profile, pool, adaptive=False):
     cfg["transport"].update(nodelay=True, keepalive_period=20,
                             heartbeat_interval=5, heartbeat_timeout=30)
     cfg["mux"].update(mux_concurrency=per, mux_framesize=frame, mux_recievebuffer=rx,
-                      mux_streambuffer=stream)
+                      mux_streambuffer=stream, stream_open_timeout=5)
     cfg.setdefault("tuning", {}).update(auto_tuning=False, workers=2, tuning_profile=tuning,
                                         buffer_profile=buffers, max_connections=maximum)
     return maximum
@@ -1534,7 +1534,7 @@ def mux_summary(cfg):
     pool = transport.get("connection_pool", 4 if "dialer" in cfg else None)
     per = mux.get("mux_concurrency", 64)
     mode = "adaptive" if transport.get("adaptive_pool", False) else "fixed"
-    label = {"latency":"Latency", "fast":"Fast"}.get(tuning.get("tuning_profile"), "Custom")
+    label = {"latency":"Game", "fast":"Fast"}.get(tuning.get("tuning_profile"), "Custom")
     if mux.get("mux_framesize") == MUX_PROFILES["social"][2] and tuning.get("tuning_profile") == "latency":
         label = "Social Browsing"
     limit = tuning.get("max_connections",4096)
@@ -1569,18 +1569,23 @@ def mux_menu(manager):
     elif choice in ("1", "2", "3"):
         profile = {"1": "game", "2": "fast", "3": "social"}[choice]
         default = MUX_PROFILES[profile][0]
-        print("Pool is configured on the client only. Prefix with A for adaptive, e.g. A16.")
-        print("Adaptive starts at 1; shrinking can close active streams on this core.")
+        if "dialer" in cfg:
+            print("Pool is configured on the client only. Prefix with A for adaptive, e.g. A16.")
+            print("Adaptive starts at 1; shrinking can close active streams on this core.")
+            value = prompt("Client sessions 1-128", str(default)).lower()
+            adaptive = value.startswith("a")
+            number = value[1:] if adaptive else value
+            if not number.isdigit() or len(number) > 3:
+                raise ManagerError("Use e.g. 32 or A32.")
+            sessions = int(number)
+        else:
+            print("Server side: client creates sessions; no connection-pool prompt is needed.")
+            sessions, adaptive = default, False
         if profile == "social":
             print("MTU does not apply to XTCPMUX; MTU is a TUN-interface setting.")
-        value = prompt("Sessions 1-128", str(default)).lower()
-        adaptive = value.startswith("a")
-        number = value[1:] if adaptive else value
-        if not number.isdigit() or len(number) > 3:
-            raise ManagerError("Use e.g. 32 or A32.")
-        limit = tune_mux(cfg, profile, int(number), adaptive)
+        limit = tune_mux(cfg, profile, sessions, adaptive)
         print(f"XTCP Max: {limit} simultaneous streams (configured ceiling, not a throughput guarantee).")
-        print("Use the same mode and pool on BOTH hosts. Only the client opens sessions.")
+        print("Apply the same profile on both peers; connection pool is set only on the client.")
     else:
         raise ManagerError("Invalid mode.")
     if saved == mux_snapshot(cfg):
