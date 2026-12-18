@@ -1265,7 +1265,10 @@ func (e *Engine) startHybridUDP(mapping Mapping) error {
 			key := source.String()
 			flow := flows[key]
 			if flow == nil {
-				if len(flows) >= e.cfg.Hybrid.MaxUDPFlows {
+				e.hybridFlowsMu.Lock()
+				globalFlowCount := len(e.hybridServerFlows)
+				e.hybridFlowsMu.Unlock()
+				if len(flows) >= e.cfg.Hybrid.MaxUDPFlows || globalFlowCount >= e.cfg.Hybrid.MaxUDPFlows {
 					e.stats.Rejected.Add(1)
 					continue
 				}
