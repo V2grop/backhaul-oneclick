@@ -243,6 +243,7 @@ func (s *stream) tryReadV1(b []byte) (n int, err error) {
 	// return tokens to session to allow more data to be received
 	if n > 0 {
 		s.sess.returnTokens(n)
+		s.tryHalfCloseCleanup()
 		return n, nil
 	}
 
@@ -294,8 +295,11 @@ func (s *stream) tryReadV2(b []byte) (n int, err error) {
 
 		// send window update if necessary
 		if notifyConsumed > 0 {
-			return n, s.sendWindowUpdate(notifyConsumed)
+			updateErr := s.sendWindowUpdate(notifyConsumed)
+			s.tryHalfCloseCleanup()
+			return n, updateErr
 		}
+		s.tryHalfCloseCleanup()
 		return n, nil
 	}
 
@@ -845,10 +849,19 @@ func (s *stream) tryHalfCloseCleanup() {
 		return
 	}
 
+	// FIN is ordered after all payload on the carrier, but the application
+	// may not have consumed every buffered byte yet. Keep the stream registered
+	// until the receive ring is empty; Read invokes this again after draining.
+	s.bufferLock.Lock()
+	empty := s.bufferRing.len() == 0
+	s.bufferLock.Unlock()
+	if !empty {
+		return
+	}
 	s.dieOnce.Do(func() {
 		close(s.die)
+		s.sess.streamClosed(s.id)
 	})
-	s.sess.streamClosed(s.id)
 }
 
 // stopTimer stops the supplied timer and drains its channel if needed.
