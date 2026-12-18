@@ -856,7 +856,7 @@ def collect_xtcpmux_manual(role: str) -> dict:
         print("Server accepts client-created sessions; connection pool is set on the client.")
     concurrency = bounded_prompt("MUX streams per session", 64, 1, 512)
     capacity = min(pool * concurrency, 32768) if pool is not None else 32768
-    maximum = bounded_prompt("Maximum simultaneous streams", min(capacity, 4096), 1, capacity)
+    maximum = bounded_prompt("XTCP Max - maximum simultaneous streams", min(capacity, 4096), 1, capacity)
     frame_text = prompt("MUX frame size bytes (4096/8192/16384/32768)", "32768")
     if frame_text not in ("4096", "8192", "16384", "32768"):
         raise ManagerError("Frame size must be 4096, 8192, 16384 or 32768 bytes.")
@@ -1192,9 +1192,11 @@ def _configure_tunnel(manager: Manager) -> None:
     if transport == "xtcpmux":
         print("\nXTCPMUX setup mode")
         print("1) Automatic - current defaults")
-        print("2) Manual - set pool, maximum streams, concurrency and buffers")
-        xtcpmux_mode = prompt("Select setup mode [1/2]", "1")
-        if xtcpmux_mode not in ("1", "2"):
+        print("2) Manual - customize pool, XTCP Max, concurrency and buffers")
+        print("3) Social Browsing - Instagram/feed optimized preset")
+        print("MTU applies to TUN interfaces, not to the XTCPMUX TCP transport.")
+        xtcpmux_mode = prompt("Select setup mode [1/3]", "1")
+        if xtcpmux_mode not in ("1", "2", "3"):
             raise ManagerError("Invalid XTCPMUX setup mode.")
 
     argv = ["create", "--mode", role, "--transport", transport]
@@ -1291,6 +1293,10 @@ def _configure_tunnel(manager: Manager) -> None:
     config = build_config(parser().parse_args(argv))
     if manual_settings is not None:
         apply_xtcpmux_manual(config, manual_settings)
+    elif transport == "xtcpmux" and xtcpmux_mode == "3":
+        limit = tune_mux(config, "social", MUX_PROFILES["social"][0], adaptive=False)
+        print(f"Social Browsing preset applied | XTCP Max={limit} streams.")
+        print("Use the same profile on both peers. MTU is not an XTCPMUX setting.")
     add_health(manager, config)
     manager.create(name, config, start=True)
     print(f"\nTunnel created: {name}")
@@ -1475,10 +1481,12 @@ def _remove_core(manager):
 MUX_PROFILES = {
     "game": (32, 128, 4096, 2 << 20, 128 << 10, "latency", "low_memory"),
     "fast": (64, 512, 32768, 4 << 20, 512 << 10, "fast", "balanced"),
+    # Conservative fixed-pool preset for interactive social feeds and short requests.
+    "social": (8, 64, 16384, 4 << 20, 1 << 20, "latency", "balanced"),
 }
 MUX_KEYS = {"transport": ("connection_pool", "adaptive_pool", "nodelay", "keepalive_period",
                           "heartbeat_interval", "heartbeat_timeout"),
-            "mux": ("mux_concurrency", "mux_framesize", "mux_recievebuffer", "mux_streambuffer"),
+            "mux": ("mux_concurrency", "mux_framesize", "mux_recievebuffer", "mux_streambuffer", "stream_open_timeout"),
             "tuning": ("auto_tuning","workers","tuning_profile","buffer_profile","max_connections")}
 
 
@@ -1504,8 +1512,14 @@ def tune_mux(cfg, profile, pool, adaptive=False):
         raise ManagerError("Choose Game or Fast and 1-128 sessions.")
     _, per, frame, rx, stream, tuning, buffers = MUX_PROFILES[profile]
     maximum = min(pool * per, 32768)
-    cfg["transport"].update(connection_pool=pool, adaptive_pool=adaptive, nodelay=True,
-                            keepalive_period=20, heartbeat_interval=5, heartbeat_timeout=30)
+    # Only the client creates carrier sessions. The server accepts them.
+    if "dialer" in cfg:
+        cfg["transport"].update(connection_pool=pool, adaptive_pool=adaptive)
+    else:
+        cfg["transport"].pop("connection_pool", None)
+        cfg["transport"]["adaptive_pool"] = False
+    cfg["transport"].update(nodelay=True, keepalive_period=20,
+                            heartbeat_interval=5, heartbeat_timeout=30)
     cfg["mux"].update(mux_concurrency=per, mux_framesize=frame, mux_recievebuffer=rx,
                       mux_streambuffer=stream)
     cfg.setdefault("tuning", {}).update(auto_tuning=False, workers=2, tuning_profile=tuning,
@@ -1520,7 +1534,9 @@ def mux_summary(cfg):
     pool = transport.get("connection_pool", 4 if "dialer" in cfg else None)
     per = mux.get("mux_concurrency", 64)
     mode = "adaptive" if transport.get("adaptive_pool", False) else "fixed"
-    label = {"latency":"Game", "fast":"Fast"}.get(tuning.get("tuning_profile"), "Custom")
+    label = {"latency":"Latency", "fast":"Fast"}.get(tuning.get("tuning_profile"), "Custom")
+    if mux.get("mux_framesize") == MUX_PROFILES["social"][2] and tuning.get("tuning_profile") == "latency":
+        label = "Social Browsing"
     limit = tuning.get("max_connections",4096)
     return (f"{label} | {mode} | pool={pool or 'peer'} | streams/session={per} | "
             f"local cap={limit} | frame={mux.get('mux_framesize',32768)} B")
@@ -1537,30 +1553,33 @@ def mux_menu(manager):
     if not cfg["transport"]["type"].endswith("mux") or "mux" not in cfg:
         raise ManagerError("Choose a TCPMUX, XTCPMUX, WSMUX, WSSMUX or XWSMUX tunnel.")
     print("Current:", mux_summary(cfg))
-    print("1) Game | 4 KiB frames | 128 streams/session | 32 sessions by default")
-    print("2) Fast | 32 KiB frames | 512 streams/session | 64 sessions by default")
-    print("3) Restore previous MUX settings")
+    print("1) Game | low-latency game preset")
+    print("2) Fast | throughput-oriented preset")
+    print("3) Social Browsing | 16 KiB frames | 64 streams/session | 8 client sessions")
+    print("4) Restore previous MUX settings")
     print("0) Back")
     choice = prompt("Mode", "0")
     if choice == "0":
         return
     saved = mux_snapshot(cfg)
-    if choice == "3":
+    if choice == "4":
         if not record.get("previous_mux"):
             raise ManagerError("No previous MUX settings stored.")
         restore_mux(cfg,record["previous_mux"])
-    elif choice in ("1", "2"):
-        profile = "game" if choice == "1" else "fast"
+    elif choice in ("1", "2", "3"):
+        profile = {"1": "game", "2": "fast", "3": "social"}[choice]
         default = MUX_PROFILES[profile][0]
-        print("Fixed pool recommended. Prefix with A for adaptive, e.g. A16.")
+        print("Pool is configured on the client only. Prefix with A for adaptive, e.g. A16.")
         print("Adaptive starts at 1; shrinking can close active streams on this core.")
+        if profile == "social":
+            print("MTU does not apply to XTCPMUX; MTU is a TUN-interface setting.")
         value = prompt("Sessions 1-128", str(default)).lower()
         adaptive = value.startswith("a")
         number = value[1:] if adaptive else value
         if not number.isdigit() or len(number) > 3:
             raise ManagerError("Use e.g. 32 or A32.")
         limit = tune_mux(cfg, profile, int(number), adaptive)
-        print(f"Configured ceiling: {limit} streams, not a throughput guarantee.")
+        print(f"XTCP Max: {limit} simultaneous streams (configured ceiling, not a throughput guarantee).")
         print("Use the same mode and pool on BOTH hosts. Only the client opens sessions.")
     else:
         raise ManagerError("Invalid mode.")
