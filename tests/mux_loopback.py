@@ -24,7 +24,7 @@ async def echo(reader, writer):
 
 
 def ports():
-    sockets = [socket.socket() for _ in range(4)]
+    sockets = [socket.socket() for _ in range(5)]
     try:
         for sock in sockets:
             sock.bind((HOST, 0))
@@ -47,7 +47,10 @@ async def health(port):
 async def run(core, mode, folder):
     backend = await asyncio.start_server(echo, HOST, 0)
     destination = backend.sockets[0].getsockname()[1]
-    tunnel, frontend, hs, hc = ports()
+    backend2 = await asyncio.start_server(echo, HOST, 0)
+    destination2 = backend2.sockets[0].getsockname()[1]
+    tunnel, frontend, hs, hc, frontend2 = ports()
+    total = 30000 if mode == "fast" and "--capacity" in sys.argv else 512
     secret = folder / "token"
     api["atomic_bytes"](secret, secrets.token_urlsafe(16).encode(), 0o600)
     pool = api["MUX_PROFILES"][mode][0]
@@ -59,7 +62,7 @@ async def run(core, mode, folder):
             args += ["--listen", endpoint, "--ports", str(frontend)] if role == "server" else ["--peer", endpoint]
             cfg = api["build_config"](api["parser"]().parse_args(args))
             if role == "server":
-                cfg["ports"]["mapping"] = [f"{HOST}:{frontend}={destination}"]
+                cfg["ports"]["mapping"] = [f"{HOST}:{frontend}={destination}", f"{HOST}:{frontend2}={destination2}"]
             cfg["tun"] = {"health_port":monitor}
             api["tune_mux"](cfg, mode, pool)
             path = folder / (role + ".toml")
@@ -89,11 +92,22 @@ async def run(core, mode, folder):
                 raise RuntimeError("echo mismatch")
 
         start = time.monotonic()
-        for _ in range(8):
-            group = await asyncio.gather(*(asyncio.open_connection(HOST, frontend) for i in range(64)))
+        for offset in range(0,total,64):
+            if offset % 1024 == 0:
+                mem = int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0])
+                if mem < 1200*1024:
+                    raise RuntimeError(f"Stopping at {offset} to preserve host memory")
+                print(f"progress {offset} available {mem//1024} MiB", flush=True)
+            group = await asyncio.gather(*(asyncio.open_connection(HOST, frontend if i%2 else frontend2) for i in range(min(64,total-offset))))
             connections.extend(group)
             await asyncio.gather(*(exchange(pair) for pair in group))
-        await asyncio.gather(*(exchange(pair) for pair in connections))
+        if total > 512:
+            await asyncio.sleep(8)
+        for base in range(0,total,128):
+            await asyncio.gather(*(exchange(pair) for pair in connections[base:base+128]))
+        for proc in children:
+            rss = Path(f"/proc/{proc.pid}/status").read_text().split("VmRSS:")[1].split()[0]
+            print("core RSS MiB", int(rss)//1024)
         for port in (hs, hc):
             status = await health(port)
             print(mode, "sessions",status["sessions"],"streams",status["streams"],"elapsed",round(time.monotonic()-start,3))
@@ -102,6 +116,7 @@ async def run(core, mode, folder):
         for r,w in connections:
             w.close()
         backend.close()
+        backend2.close()
         for p in children:
             if p.returncode is None:
                 p.terminate()
@@ -114,8 +129,8 @@ async def run(core, mode, folder):
 
 async def main():
     with tempfile.TemporaryDirectory() as folder:
-        for mode in ("game", "fast"):
-            await asyncio.wait_for(run(sys.argv[1], mode, Path(folder)), 90)
+        for mode in (("fast",) if "--capacity" in sys.argv else ("game", "fast")):
+            await asyncio.wait_for(run(sys.argv[1], mode, Path(folder)), 180)
 
 
 if __name__ == "__main__":
