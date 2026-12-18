@@ -1405,8 +1405,208 @@ def _remove_core(manager):
     print("BHMP removed from this host. Other installations and system logs were preserved.")
 
 
+# Profiles are opt-in, per-tunnel. Never change host-wide networking settings.
+MUX_PROFILES = {
+    "game": (32, 128, 4096, 2 << 20, 128 << 10, "latency", "low_memory"),
+    "fast": (64, 512, 32768, 4 << 20, 512 << 10, "fast", "balanced"),
+}
+MUX_KEYS = {"transport": ("connection_pool", "adaptive_pool", "nodelay", "keepalive_period",
+                          "heartbeat_interval", "heartbeat_timeout"),
+            "mux": ("mux_concurrency", "mux_framesize", "mux_recievebuffer", "mux_streambuffer"),
+            "tuning": ("auto_tuning","workers","tuning_profile","buffer_profile","max_connections")}
+
+
+def mux_snapshot(cfg):
+    return {section: {k: cfg[section][k] for k in keys if k in cfg.get(section, {})}
+            for section, keys in MUX_KEYS.items()}
+
+
+def restore_mux(cfg, saved):
+    for section, keys in MUX_KEYS.items():
+        table = cfg.setdefault(section, {})
+        for key in keys:
+            if key in saved[section]:
+                table[key] = saved[section][key]
+            else:
+                table.pop(key, None)
+
+
+def tune_mux(cfg, profile, pool, adaptive=False):
+    if not cfg["transport"]["type"].endswith("mux") or "mux" not in cfg:
+        raise ManagerError("This setting requires a MUX tunnel.")
+    if profile not in MUX_PROFILES or not 1 <= pool <= 128:
+        raise ManagerError("Choose Game or Fast and 1-128 sessions.")
+    _, per, frame, rx, stream, tuning, buffers = MUX_PROFILES[profile]
+    maximum = min(pool * per, 32768)
+    cfg["transport"].update(connection_pool=pool, adaptive_pool=adaptive, nodelay=True,
+                            keepalive_period=20, heartbeat_interval=5, heartbeat_timeout=30)
+    cfg["mux"].update(mux_concurrency=per, mux_framesize=frame, mux_recievebuffer=rx,
+                      mux_streambuffer=stream)
+    cfg.setdefault("tuning", {}).update(auto_tuning=False, workers=2, tuning_profile=tuning,
+                                        buffer_profile=buffers, max_connections=maximum)
+    return maximum
+
+
+def mux_summary(cfg):
+    transport = cfg["transport"]
+    tuning = cfg.get("tuning", {})
+    mux = cfg.get("mux", {})
+    pool = transport.get("connection_pool", 4 if "dialer" in cfg else None)
+    per = mux.get("mux_concurrency", 64)
+    mode = "adaptive" if transport.get("adaptive_pool", False) else "fixed"
+    label = {"latency":"Game", "fast":"Fast"}.get(tuning.get("tuning_profile"), "Custom")
+    limit = tuning.get("max_connections",4096)
+    return (f"{label} | {mode} | pool={pool or 'peer'} | streams/session={per} | "
+            f"local cap={limit} | frame={mux.get('mux_framesize',32768)} B")
+
+
+def mux_menu(manager):
+    name = _select_tunnel(manager)
+    if not name:
+        return
+    initial = manager.state()
+    record = manager.owned(name, initial)
+    path = manager.config_path(name)
+    cfg = read_config(path)
+    if not cfg["transport"]["type"].endswith("mux") or "mux" not in cfg:
+        raise ManagerError("Choose a TCPMUX, XTCPMUX, WSMUX, WSSMUX or XWSMUX tunnel.")
+    print("Current:", mux_summary(cfg))
+    print("1) Game | 4 KiB frames | 128 streams/session | 32 sessions by default")
+    print("2) Fast | 32 KiB frames | 512 streams/session | 64 sessions by default")
+    print("3) Restore previous MUX settings")
+    print("0) Back")
+    choice = prompt("Mode", "0")
+    if choice == "0":
+        return
+    saved = mux_snapshot(cfg)
+    if choice == "3":
+        if not record.get("previous_mux"):
+            raise ManagerError("No previous MUX settings stored.")
+        restore_mux(cfg,record["previous_mux"])
+    elif choice in ("1", "2"):
+        profile = "game" if choice == "1" else "fast"
+        default = MUX_PROFILES[profile][0]
+        print("Fixed pool recommended. Prefix with A for adaptive, e.g. A16.")
+        print("Adaptive starts at 1; shrinking can close active streams on this core.")
+        value = prompt("Sessions 1-128", str(default)).lower()
+        adaptive = value.startswith("a")
+        number = value[1:] if adaptive else value
+        if not number.isdigit() or len(number) > 3:
+            raise ManagerError("Use e.g. 32 or A32.")
+        limit = tune_mux(cfg, profile, int(number), adaptive)
+        print(f"Configured ceiling: {limit} streams, not a throughput guarantee.")
+        print("Use the same mode and pool on BOTH hosts. Only the client opens sessions.")
+    else:
+        raise ManagerError("Invalid mode.")
+    if saved == mux_snapshot(cfg):
+        print("Already configured. No restart.")
+        return
+    print("Proposed:", mux_summary(cfg))
+    if not yes("Apply to " + name + "? Active connections on this tunnel will disconnect"):
+        return
+    with manager.lock():
+        state = manager.state()
+        current = manager.owned(name, state)
+        if current != record:
+            raise ManagerError("Config changed. Reopen MUX settings.")
+        old_state = copy.deepcopy(state)
+        old = path.read_bytes()
+        add_health(manager, cfg)
+        content = config_bytes(cfg)
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            candidate = Path(tmp) / "mux.toml"
+            atomic_bytes(candidate,content,0o600)
+            manager.validate_config(candidate)
+        active = manager.service("is-active", name)
+        if active:
+            manager.service("stop", name)
+        try:
+            atomic_bytes(path,content,0o600)
+            current["config_sha256"] = digest(path)
+            current["previous_mux"] = saved
+            if active:
+                manager.start_service(name)
+            manager.save_state(state)
+        except BaseException:
+            if active:
+                with contextlib.suppress(Exception):
+                    manager.service("stop", name)
+            atomic_bytes(path,old,0o600)
+            manager.save_state(old_state)
+            if active:
+                manager.start_service(name)
+            raise
+    print("MUX saved.",peer_state(manager,name,active))
+
+
+def resource_sample(manager, name):
+    if manager.openrc():
+        pid = int(manager.path(f"/run/bhmp-{name}.pid").read_text())
+    else:
+        unit = manager.service_path(name).name
+        pid = int(manager.command(["systemctl","show","-p","MainPID","--value",unit]).stdout)
+    if pid <= 0:
+        raise ValueError("No running PID")
+    proc = Path("/proc") / str(pid)
+    if not (proc / "exe").samefile(manager.binary):
+        raise ValueError("Unexpected process")
+    def ticks():
+        fields = (proc/"stat").read_text().rsplit(")",1)[1].split()
+        return int(fields[11])+int(fields[12])
+    a = ticks()
+    start = time.monotonic()
+    time.sleep(0.6)
+    cpu = 100 * (ticks()-a) / os.sysconf("SC_CLK_TCK") / (time.monotonic()-start)
+    rss = int((proc/"statm").read_text().split()[1])*os.sysconf("SC_PAGE_SIZE")/(1<<20)
+    fds = sum(1 for _ in (proc/"fd").iterdir())
+    limit = next(line.split()[3] for line in (proc/"limits").read_text().splitlines() if line.startswith("Max open files"))
+    print(f"Core CPU={cpu:.0f}% (100% per core) | RSS={rss:.0f} MiB | FD={fds}/{limit}")
+    if cpu >= 180:
+        print("High CPU on 2 cores. More sessions may increase contention.")
+    if limit.isdigit() and int(limit) < 33000:
+        print("File limit is tight for 30k connections.")
+
+
+def mux_monitor(manager):
+    name = _select_tunnel(manager)
+    if not name:
+        return
+    cfg = read_config(manager.config_path(name))
+    if "mux" not in cfg:
+        raise ManagerError("Select a MUX tunnel.")
+    print(mux_summary(cfg))
+    if manager.root or not manager.service("is-active",name):
+        return
+    try:
+        resource_sample(manager,name)
+    except (OSError, ValueError, ManagerError, IndexError, StopIteration):
+        print("Process statistics unavailable.")
+    try:
+        mem = Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0]
+        print(f"Host RAM available: {int(mem)//1024} MiB")
+        if int(mem)<1024*1024:
+            print("Low available RAM. Avoid increasing concurrency.")
+        if "dialer" in cfg:
+            lo,hi = map(int,Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
+            print(f"Local ephemeral port range: {lo}-{hi} ({hi-lo+1} before exclusions).")
+            if hi-lo+1 < 30000:
+                print("A single local backend IP:port may exhaust source ports before 30k.")
+    except (OSError,ValueError,IndexError):
+        print("Host statistics unavailable.")
+    try:
+        report = manager.health(name)
+        n, used = int(report["sessions"]), int(report["streams"])
+        per = cfg["mux"].get("mux_concurrency",64)
+        cap = min(n*per,cfg.get("tuning",{}).get("max_connections",4096))
+        print(f"Sessions={n} | streams={used} | estimated live ceiling={cap} | rejected={int(report['rejected'])}")
+        if cap and used >= cap*0.85:
+            print("Above 85% of estimated stream capacity. Check CPU, RAM and peer limits.")
+    except (OSError,ManagerError,ValueError,KeyError,TypeError):
+        print("Session counters unavailable. Apply a profile to enable loopback health.")
+
+
 def wizard(manager: Manager) -> None:
-    print(f"BHMP EASY 3 - ISOLATED BACKHAUL MANAGER - {CHANNEL}")
+    print(f"BHMP EASY 4 - ISOLATED BACKHAUL MANAGER - {CHANNEL}")
     print("Independent multi-protocol core")
     while True:
         print("\n1) Configure a new tunnel")
@@ -1419,8 +1619,10 @@ def wizard(manager: Manager) -> None:
         print("8) Quick XTCPMUX client: connect or update token")
         print("9) Delete one tunnel")
         print("10) Show existing Iran server token")
+        print("11) MUX settings: Game / Fast / pool size / restore")
+        print("12) MUX monitor: CPU / RAM / sessions / limits")
         print("0) Exit")
-        choice = prompt("Select [0-10]", "0")
+        choice = prompt("Select [0-12]", "0")
         try:
             if choice == "0":
                 return
@@ -1436,6 +1638,10 @@ def wizard(manager: Manager) -> None:
                 _diagnostics(manager)
             elif choice == "8":
                 quick_client(manager)
+            elif choice == "11":
+                mux_menu(manager)
+            elif choice == "12":
+                mux_monitor(manager)
             elif choice == "10":
                 show_existing(manager)
             elif choice == "9":
