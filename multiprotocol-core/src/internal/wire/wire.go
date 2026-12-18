@@ -32,7 +32,7 @@ func validateOptions(o Options) error {
 		return errors.New("session token must contain 16..4096 bytes")
 	}
 	switch o.Transport {
-	case "tcp", "tcpmux", "xtcpmux", "ws", "wss", "wsmux", "wssmux", "xwsmux", "anytls", "tun":
+	case "tcp", "tcpmux", "xtcpmux", "xtcpmux-hybrid", "ws", "wss", "wsmux", "wssmux", "xwsmux", "anytls", "tun":
 	default:
 		return errors.New("unsupported session transport")
 	}
