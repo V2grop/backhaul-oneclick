@@ -36,6 +36,11 @@ const (
 // Session wraps one authenticated QUIC connection. A single QUIC connection is
 // used per peer; QUIC handles congestion control, pacing, loss recovery and path
 // validation. Application datagrams remain unreliable and preserve message bounds.
+type Listener struct {
+	inner *quic.Listener
+	token string
+}
+
 type Session struct {
 	conn    *quic.Conn
 	sendMu  sync.Mutex
@@ -127,12 +132,33 @@ func QUICConfig(keepAlive time.Duration) *quic.Config {
 	}
 }
 
-func Listen(addr, token string, keepAlive time.Duration) (*quic.Listener, error) {
+func Listen(addr, token string, keepAlive time.Duration) (*Listener, error) {
 	tlsConfig, err := ServerTLS(token)
 	if err != nil {
 		return nil, err
 	}
-	return quic.ListenAddr(addr, tlsConfig, QUICConfig(keepAlive))
+	inner, err := quic.ListenAddr(addr, tlsConfig, QUICConfig(keepAlive))
+	if err != nil {
+		return nil, err
+	}
+	return &Listener{inner: inner, token: token}, nil
+}
+
+func (l *Listener) Addr() net.Addr { return l.inner.Addr() }
+
+func (l *Listener) Close() error { return l.inner.Close() }
+
+func (l *Listener) Accept(ctx context.Context) (*Session, error) {
+	conn, err := l.inner.Accept(ctx)
+	if err != nil {
+		return nil, err
+	}
+	session := &Session{conn: conn}
+	if err = session.authenticate(ctx, l.token, true); err != nil {
+		_ = conn.CloseWithError(1, "hybrid authentication failed")
+		return nil, err
+	}
+	return session, nil
 }
 
 func Dial(ctx context.Context, addr, token string, keepAlive time.Duration) (*Session, error) {
@@ -146,19 +172,6 @@ func Dial(ctx context.Context, addr, token string, keepAlive time.Duration) (*Se
 	}
 	session := &Session{conn: conn}
 	if err = session.authenticate(ctx, token, false); err != nil {
-		_ = conn.CloseWithError(1, "hybrid authentication failed")
-		return nil, err
-	}
-	return session, nil
-}
-
-func Accept(ctx context.Context, listener *quic.Listener, token string) (*Session, error) {
-	conn, err := listener.Accept(ctx)
-	if err != nil {
-		return nil, err
-	}
-	session := &Session{conn: conn}
-	if err = session.authenticate(ctx, token, true); err != nil {
 		_ = conn.CloseWithError(1, "hybrid authentication failed")
 		return nil, err
 	}
