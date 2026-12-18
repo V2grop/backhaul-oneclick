@@ -1,0 +1,25 @@
+name: XWSMUX V4 validation
+
+on:
+  push:
+    branches:
+      - codex/xwsmux-v4-redesign
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  shell-validation:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Bash syntax
+        run: |
+          bash -n xwsmux-v4-manager.sh
+          bash -n tests/test-xwsmux-v4-manager.sh
+      - name: Smoke tests
+        run: bash tests/test-xwsmux-v4-manager.sh
