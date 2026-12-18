@@ -1193,7 +1193,7 @@ def _configure_tunnel(manager: Manager) -> None:
         print("\nXTCPMUX setup mode")
         print("1) Automatic - current defaults")
         print("2) Manual - customize pool, XTCP Max, concurrency and buffers")
-        print("3) Social Browsing - Instagram/feed optimized preset")
+        print("3) Social Browsing - Fast-compatible capacity for high concurrent feeds")
         print("MTU applies to TUN interfaces, not to the XTCPMUX TCP transport.")
         xtcpmux_mode = prompt("Select setup mode [1/3]", "1")
         if xtcpmux_mode not in ("1", "2", "3"):
@@ -1295,8 +1295,8 @@ def _configure_tunnel(manager: Manager) -> None:
         apply_xtcpmux_manual(config, manual_settings)
     elif transport == "xtcpmux" and xtcpmux_mode == "3":
         limit = tune_mux(config, "social", MUX_PROFILES["social"][0], adaptive=False)
-        print(f"Social Browsing preset applied | XTCP Max={limit} streams.")
-        print("Use the same profile on both peers. MTU is not an XTCPMUX setting.")
+        print(f"Social Browsing preset applied with Fast-compatible capacity | XTCP Max={limit} streams.")
+        print("Apply the same profile on both peers. This preset avoids the former 512-stream ceiling.")
     add_health(manager, config)
     manager.create(name, config, start=True)
     print(f"\nTunnel created: {name}")
@@ -1481,8 +1481,9 @@ def _remove_core(manager):
 MUX_PROFILES = {
     "game": (32, 128, 4096, 2 << 20, 128 << 10, "latency", "low_memory"),
     "fast": (64, 512, 32768, 4 << 20, 512 << 10, "fast", "balanced"),
-    # Conservative fixed-pool preset for interactive social feeds and short requests.
-    "social": (8, 64, 16384, 4 << 20, 1 << 20, "latency", "balanced"),
+    # Social traffic uses the proven Fast capacity: the former 8x64 pool capped at 512 streams
+    # and was below the observed production load. Keep the same tested transport limits as Fast.
+    "social": (64, 512, 32768, 4 << 20, 512 << 10, "fast", "balanced"),
 }
 MUX_KEYS = {"transport": ("connection_pool", "adaptive_pool", "nodelay", "keepalive_period",
                           "heartbeat_interval", "heartbeat_timeout"),
@@ -1555,7 +1556,7 @@ def mux_menu(manager):
     print("Current:", mux_summary(cfg))
     print("1) Game | low-latency game preset")
     print("2) Fast | throughput-oriented preset")
-    print("3) Social Browsing | 16 KiB frames | 64 streams/session | 8 client sessions")
+    print("3) Social Browsing | Fast-compatible | 32 KiB frames | 512 streams/session | 64 client sessions")
     print("4) Restore previous MUX settings")
     print("0) Back")
     choice = prompt("Mode", "0")
