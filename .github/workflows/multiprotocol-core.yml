@@ -8,6 +8,7 @@ on:
       - 'multiprotocol-core/**'
       - 'install.sh'
       - 'install-local.sh'
+      - 'update-menu.sh'
       - '.github/workflows/multiprotocol-core.yml'
   pull_request:
     paths:
@@ -26,6 +27,7 @@ jobs:
         run: |
           bash -n install.sh
           bash -n install-local.sh
+          bash -n update-menu.sh
       - name: Verify installer launches upstream manager menu
         run: grep -F 'exec /usr/local/bin/backhaul-manager menu' install-local.sh
   go-tests:
