@@ -183,6 +183,22 @@ func liveStop(t *testing.T, cancel context.CancelFunc, engines ...*liveEngineRes
 	}
 }
 
+func writeAllTest(w io.Writer, payload []byte) error {
+	for len(payload) > 0 {
+		n, err := w.Write(payload)
+		if n > 0 {
+			payload = payload[n:]
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}
+
 func TestEngineLiveHalfCloseWithSinglePeerAndFlowSlot(t *testing.T) {
 	for _, transport := range []string{"tcp", "tcpmux"} {
 		t.Run(transport, func(t *testing.T) {
@@ -215,11 +231,7 @@ func TestEngineLiveHalfCloseWithSinglePeerAndFlowSlot(t *testing.T) {
 					return
 				}
 				// No reply is produced until the backend observes real TCP EOF.
-				n, err := io.Copy(conn, bytes.NewReader(response))
-				if err == nil && n != int64(len(response)) {
-					err = io.ErrShortWrite
-				}
-				served <- err
+				served <- writeAllTest(conn, response)
 			}()
 			serverConfig, clientConfig, frontend, health := liveConfigPair(t, transport, backend.Addr().String(), false)
 			ctx, cancel := context.WithCancel(context.Background())
@@ -233,8 +245,8 @@ func TestEngineLiveHalfCloseWithSinglePeerAndFlowSlot(t *testing.T) {
 			}
 			defer conn.Close()
 			conn.SetDeadline(time.Now().Add(6 * time.Second))
-			if n, copyErr := io.Copy(conn, bytes.NewReader(request)); copyErr != nil || n != int64(len(request)) {
-				t.Fatalf("request write incomplete: bytes=%d err=%v", n, copyErr)
+			if writeErr := writeAllTest(conn, request); writeErr != nil {
+				t.Fatalf("request write incomplete: %v", writeErr)
 			}
 			if err = conn.(*net.TCPConn).CloseWrite(); err != nil {
 				t.Fatal(err)
