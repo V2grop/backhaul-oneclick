@@ -49,13 +49,32 @@ type Session struct {
 	closeMu    sync.Once
 }
 
-type Flow struct {
+type FlowRequest struct {
 	ID     uint64
 	Target string
+	stream *quic.Stream
+	once   sync.Once
+}
+
+func (r *FlowRequest) Ack(ok bool) error {
+	var result error
+	r.once.Do(func() {
+		reply := make([]byte, 13)
+		copy(reply[:4], "BHA1")
+		binary.BigEndian.PutUint64(reply[4:12], r.ID)
+		if ok {
+			reply[12] = 1
+		}
+		result = writeAll(r.stream, reply)
+		if closeErr := r.stream.Close(); result == nil {
+			result = closeErr
+		}
+	})
+	return result
 }
 
 type Message struct {
-	Flow    *Flow
+	Flow    *FlowRequest
 	FlowID  uint64
 	Payload []byte
 }
@@ -360,21 +379,35 @@ func (s *Session) OpenFlow(ctx context.Context, id uint64, target string) error 
 	if id == 0 || !validTarget(target) {
 		return errors.New("invalid hybrid UDP flow")
 	}
+	if len(target) > maxTargetLength {
+		return errors.New("hybrid UDP target is too long")
+	}
 	stream, err := s.conn.OpenStreamSync(ctx)
 	if err != nil {
 		return err
 	}
 	defer stream.Close()
-	_ = stream.SetDeadline(time.Now().Add(10 * time.Second))
-	if len(target) > maxTargetLength {
-		return errors.New("hybrid UDP target is too long")
+	deadline := time.Now().Add(10 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
 	}
+	_ = stream.SetDeadline(deadline)
 	frame := make([]byte, 14+len(target))
 	copy(frame[:4], flowMagic)
 	binary.BigEndian.PutUint64(frame[4:12], id)
 	binary.BigEndian.PutUint16(frame[12:14], uint16(len(target)))
 	copy(frame[14:], target)
-	return writeAll(stream, frame)
+	if err = writeAll(stream, frame); err != nil {
+		return err
+	}
+	reply := make([]byte, 13)
+	if _, err = io.ReadFull(stream, reply); err != nil {
+		return err
+	}
+	if string(reply[:4]) != "BHA1" || binary.BigEndian.Uint64(reply[4:12]) != id || reply[12] != 1 {
+		return errors.New("hybrid peer rejected UDP flow setup")
+	}
+	return nil
 }
 
 // AcceptMessage receives a flow-open command or one oversized UDP payload
@@ -385,7 +418,12 @@ func (s *Session) AcceptMessage(ctx context.Context) (Message, error) {
 	if err != nil {
 		return Message{}, err
 	}
-	defer stream.Close()
+	keepOpen := false
+	defer func() {
+		if !keepOpen {
+			_ = stream.Close()
+		}
+	}()
 	_ = stream.SetDeadline(time.Now().Add(10 * time.Second))
 	var magic [4]byte
 	if _, err = io.ReadFull(stream, magic[:]); err != nil {
@@ -410,7 +448,8 @@ func (s *Session) AcceptMessage(ctx context.Context) (Message, error) {
 		if !validTarget(value) {
 			return Message{}, errors.New("invalid hybrid UDP target")
 		}
-		return Message{Flow: &Flow{ID: id, Target: value}}, nil
+		keepOpen = true
+		return Message{Flow: &FlowRequest{ID: id, Target: value, stream: stream}}, nil
 	case "BHD1":
 		header := make([]byte, 12)
 		if _, err = io.ReadFull(stream, header); err != nil {
@@ -433,13 +472,13 @@ func (s *Session) AcceptMessage(ctx context.Context) (Message, error) {
 
 // AcceptFlow is retained for small external integrations that only expect flow
 // setup. The core uses AcceptMessage to also receive large datagram fallbacks.
-func (s *Session) AcceptFlow(ctx context.Context) (Flow, error) {
+func (s *Session) AcceptFlow(ctx context.Context) (FlowRequest, error) {
 	message, err := s.AcceptMessage(ctx)
 	if err != nil {
-		return Flow{}, err
+		return FlowRequest{}, err
 	}
 	if message.Flow == nil {
-		return Flow{}, errors.New("unexpected hybrid datagram control message")
+		return FlowRequest{}, errors.New("unexpected hybrid datagram control message")
 	}
 	return *message.Flow, nil
 }
