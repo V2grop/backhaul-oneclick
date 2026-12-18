@@ -1,54 +1,32 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# فقط این مقدار را یک‌بار با نام کاربری و نام ریپوی خودت عوض کن.
-GITHUB_REPO="V2grop/backhaul-oneclick"
-BRANCH="main"
-RAW_BASE="https://raw.githubusercontent.com/${GITHUB_REPO}/${BRANCH}"
+VERSION="0.2.0-preview"
+ARCHIVE_NAME="backhaul-multiprotocol-core-v0.2.0-preview.zip"
+RELEASE_URL="https://github.com/V2grop/backhaul-oneclick/releases/download/v0.2.0-preview/${ARCHIVE_NAME}"
+EXPECTED_SHA256="b0e3173ee4b8d63663df4e74274fcbf5ef2c7a1daeb74dd5df6fa3bfadbf9761"
+INSTALLER_URL="https://raw.githubusercontent.com/V2grop/backhaul-oneclick/codex/multiprotocol-core-xwsmux-xtcpmux/install-local.sh"
 
-BASE_DIR="/root/backhaul-core"
-BIN_PATH="${BASE_DIR}/backhaul_premium"
-INSTALLER_PATH="/root/backhaul_easy_installer.sh"
+fail(){ printf '\033[1;31m[ERROR]\033[0m %s\n' "$*" >&2; exit 1; }
+info(){ printf '\033[1;36m[INFO]\033[0m %s\n' "$*"; }
 
-# هش فایل‌هایی که در این بسته تحویل شده‌اند.
-BIN_SHA256="a57a8e0c4216e7971718104b5c9744a056d110411179fff789933caff0c53428"
-INSTALLER_SHA256="2d958092a05501a924e3d8eb7fb3498fea8db8454388287316867d096563dd8b"
-
-fail() {
-  printf 'ERROR: %s\n' "$*" >&2
-  exit 1
-}
-
-[[ ${EUID:-$(id -u)} -eq 0 ]] || fail "این نصب‌کننده باید با root اجرا شود: sudo -i"
-[[ "$GITHUB_REPO" != "YOUR_GITHUB_USERNAME/YOUR_REPOSITORY" ]] || \
-  fail "داخل install.sh مقدار GITHUB_REPO را با username/repository خودت عوض کن."
-command -v curl >/dev/null 2>&1 || fail "curl نصب نیست. روی Ubuntu/Debian: apt update && apt install -y curl"
-command -v sha256sum >/dev/null 2>&1 || fail "sha256sum روی سیستم پیدا نشد."
-
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-
-printf '[1/4] Downloading core...\n'
-curl -fL --retry 3 --connect-timeout 15 \
-  -o "$TMP_DIR/backhaul_premium" \
-  "$RAW_BASE/backhaul_premium"
-
-printf '[2/4] Downloading installer...\n'
-curl -fL --retry 3 --connect-timeout 15 \
-  -o "$TMP_DIR/backhaul_easy_installer.sh" \
-  "$RAW_BASE/backhaul_easy_installer.sh"
-
-printf '[3/4] Verifying checksums...\n'
-echo "${BIN_SHA256}  $TMP_DIR/backhaul_premium" | sha256sum -c -
-echo "${INSTALLER_SHA256}  $TMP_DIR/backhaul_easy_installer.sh" | sha256sum -c -
-
-printf '[4/4] Installing files...\n'
-mkdir -p "$BASE_DIR"
-install -o root -g root -m 700 "$TMP_DIR/backhaul_premium" "$BIN_PATH"
-install -o root -g root -m 700 "$TMP_DIR/backhaul_easy_installer.sh" "$INSTALLER_PATH"
-
-printf '\nFiles installed successfully.\n'
-printf 'Core: %s\n' "$BIN_PATH"
-printf 'Installer: %s\n\n' "$INSTALLER_PATH"
-
-exec bash "$INSTALLER_PATH" "$@"
+[[ ${EUID:-$(id -u)} -eq 0 ]] || fail "Run as root: sudo -i"
+[[ "$(uname -s)" == Linux ]] || fail "Linux is required."
+for c in curl sha256sum python3 systemctl; do command -v "$c" >/dev/null 2>&1 || fail "Missing dependency: $c"; done
+[[ -d /run/systemd/system ]] || fail "systemd is required."
+python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3,11) else 1)' || fail "Python 3.11+ is required."
+command -v go >/dev/null 2>&1 || fail "Go 1.26+ is required. Install Go and run again."
+GO_VERSION="$(go version | awk '{print $3}' | sed 's/^go//')"
+python3 - "$GO_VERSION" <<'PY'
+import re,sys
+m=re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?",sys.argv[1])
+if not m or tuple(int(x or 0) for x in m.groups()) < (1,26,0):
+    raise SystemExit("Go 1.26.0+ is required; found "+sys.argv[1])
+PY
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+info "Downloading Multi-Protocol Core ${VERSION} from GitHub Releases..."
+curl -fL --retry 3 --connect-timeout 15 "$RELEASE_URL" -o "$TMP/$ARCHIVE_NAME" || fail "Release asset not uploaded yet: $ARCHIVE_NAME"
+printf '%s  %s\n' "$EXPECTED_SHA256" "$TMP/$ARCHIVE_NAME" | sha256sum -c - || fail "Archive checksum mismatch."
+curl -fL --retry 3 "$INSTALLER_URL" -o "$TMP/install-local.sh"
+bash "$TMP/install-local.sh" "$TMP/$ARCHIVE_NAME"
