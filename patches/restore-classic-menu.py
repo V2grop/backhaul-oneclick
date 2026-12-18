@@ -254,27 +254,34 @@ def _remove_core(manager: Manager) -> None:
         print("Removal cancelled.")
         return
     state = manager.state()
-    for name in list(state["tunnels"]):
-        manager.action("delete", name)
-    state = manager.state()
+    manager_files = []
     for logical, expected in state.get("manager_files", {}).items():
         target = manager.path(logical)
         if target.exists():
             safe_file(target)
             if digest(target) != expected:
                 raise ManagerError(f"Refusing to remove a modified manager file: {logical}")
-            target.unlink()
-    if manager.binary.exists():
+            manager_files.append(target)
+    core_exists = manager.binary.exists()
+    if core_exists:
         safe_file(manager.binary)
         if not state.get("core_sha256") or digest(manager.binary) != state["core_sha256"]:
             raise ManagerError("Refusing to remove an unrecognized or modified core binary.")
-        manager.binary.unlink()
-    if manager.state_path.exists():
-        safe_file(manager.state_path)
-        manager.state_path.unlink()
     lock_path = manager.path("/var/lib/backhaul-manager/lock")
     if lock_path.exists():
         safe_file(lock_path)
+    if manager.state_path.exists():
+        safe_file(manager.state_path)
+
+    for name in list(state["tunnels"]):
+        manager.action("delete", name)
+    for target in manager_files:
+        target.unlink()
+    if core_exists:
+        manager.binary.unlink()
+    if manager.state_path.exists():
+        manager.state_path.unlink()
+    if lock_path.exists():
         lock_path.unlink()
     print("Backhaul core and manager-owned tunnels removed.")
     print("The retained source archive under /opt was left untouched.")
