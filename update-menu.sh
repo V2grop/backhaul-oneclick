@@ -6,7 +6,7 @@ STATE="/var/lib/backhaul-manager/state.json"
 PATCH_URL="https://raw.githubusercontent.com/V2grop/backhaul-oneclick/a92a9491f1c1b452d613cb3c82c77321f6349661/patches/restore-classic-menu.py"
 
 fail(){ printf '\033[1;31m[ERROR]\033[0m %s\n' "$*" >&2; exit 1; }
-[[ ${EUID:-$(id -u)} -eq 0 ]] || fail "Run as root."
+if [ "$(id -u)" != "0" ]; then fail "Run as root."; fi
 command -v curl >/dev/null 2>&1 || fail "curl is required."
 command -v python3 >/dev/null 2>&1 || fail "Python 3 is required."
 [[ -f "$MANAGER" && ! -L "$MANAGER" ]] || fail "Installed Backhaul manager was not found or is not a regular file."
