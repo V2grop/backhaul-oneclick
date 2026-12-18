@@ -33,10 +33,10 @@ import urllib.request
 from pathlib import Path, PurePosixPath
 
 CHANNEL = "t.me/ir_spoof"
-TRANSPORTS = ("tcp", "tcpmux", "xtcpmux", "ws", "wss", "wsmux", "wssmux", "xwsmux", "anytls", "tun")
+TRANSPORTS = ("tcp", "tcpmux", "xtcpmux", "xtcpmux-hybrid", "ws", "wss", "wsmux", "wssmux", "xwsmux", "anytls", "tun")
 IPX_PROFILES = ("icmp", "ipip", "udp", "tcp", "gre", "bip")
 TLS_TRANSPORTS = ("wss", "wssmux", "anytls")
-SECTIONS = ("listener", "dialer", "transport", "tun", "ipx", "mux", "security", "tls", "tuning", "accept_udp", "logging", "ports")
+SECTIONS = ("listener", "dialer", "transport", "tun", "ipx", "mux", "security", "tls", "tuning", "accept_udp", "hybrid", "logging", "ports")
 ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}\Z")
 SHA_RE = re.compile(r"[0-9a-fA-F]{64}\Z")
 KEY_RE = re.compile(r"[a-z][a-z0-9_]*\Z")
@@ -777,7 +777,7 @@ def build_config(args: argparse.Namespace) -> dict:
     else:
         config["security"] = {"token": secret}
         config["transport"].update({"nodelay": True, "keepalive_period": 40})
-        if args.transport in ("xwsmux", "xtcpmux"):
+        if args.transport in ("xwsmux", "xtcpmux", "xtcpmux-hybrid"):
             config["transport"].update({"adaptive_pool": True, "keepalive_period": 20,
                                          "heartbeat_interval": 5, "heartbeat_timeout": 15})
         if args.mode == "server":
@@ -793,7 +793,7 @@ def build_config(args: argparse.Namespace) -> dict:
             if not args.peer:
                 raise ManagerError("Client requires --peer HOST:PORT.")
             config["dialer"] = {"remote_addr": safe_text(args.peer), "dial_timeout": 10,
-                                "retry_interval": 2 if args.transport in ("xwsmux", "xtcpmux") else 3}
+                                "retry_interval": 2 if args.transport in ("xwsmux", "xtcpmux", "xtcpmux-hybrid") else 3}
             if args.edge:
                 config["dialer"]["edge_ip"] = safe_text(args.edge)
             if args.source_bind:
@@ -801,11 +801,20 @@ def build_config(args: argparse.Namespace) -> dict:
                 config["dialer"]["local_addr" if len(values) == 1 else "local_addrs"] = values[0] if len(values) == 1 else values
             if args.transport != "tun":
                 config["transport"]["connection_pool"] = args.pool
-    if args.transport.endswith("mux"):
+    if args.transport.endswith("mux") or args.transport == "xtcpmux-hybrid":
         config["mux"] = {"mux_version": 2, "mux_concurrency": 8, "mux_framesize": 32768,
                          "mux_recievebuffer": 4194304, "mux_streambuffer": 2097152}
-        if args.transport in ("xwsmux", "xtcpmux"):
+        if args.transport in ("xwsmux", "xtcpmux", "xtcpmux-hybrid"):
             config["mux"].update({"mux_streambuffer": 1048576, "stream_open_timeout": 5})
+    if args.transport == "xtcpmux-hybrid":
+        # The QUIC UDP sidecar uses the same host and port number as the XTCPMUX
+        # TCP listener/dialer. TCP and UDP sockets can safely share a port number.
+        if args.mode == "server":
+            config["hybrid"] = {"udp_listen_addr": safe_text(args.listen), "udp_fallback": True,
+                                "max_udp_flows": 4096, "max_datagram_payload": 1100}
+        else:
+            config["hybrid"] = {"udp_peer_addr": safe_text(args.peer), "udp_fallback": True,
+                                "max_udp_flows": 4096, "max_datagram_payload": 1100}
     if args.transport == "tun":
         local = args.tun_local or ("10.200.0.1/30" if args.mode == "server" else "10.200.0.2/30")
         remote = args.tun_remote or ("10.200.0.2/30" if args.mode == "server" else "10.200.0.1/30")
