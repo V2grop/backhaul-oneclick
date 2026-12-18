@@ -27,11 +27,13 @@ import (
 )
 
 type Stats struct {
-	Sessions atomic.Int64
-	Streams  atomic.Int64
-	Rejected atomic.Uint64
-	Bytes    atomic.Uint64
-	Ready    atomic.Bool
+	Sessions       atomic.Int64
+	Streams        atomic.Int64
+	Rejected       atomic.Uint64
+	Bytes          atomic.Uint64
+	Ready          atomic.Bool
+	HybridReady    atomic.Bool
+	HybridFallbacks atomic.Uint64
 }
 type Engine struct {
 	cfg         config.Config
@@ -890,7 +892,7 @@ func (e *Engine) health() error {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"ready": e.stats.Ready.Load(), "sessions": e.stats.Sessions.Load(), "streams": e.stats.Streams.Load(), "rejected": e.stats.Rejected.Load(), "bytes": e.stats.Bytes.Load(), "channel": "ir_spoof"})
+		json.NewEncoder(w).Encode(map[string]any{"ready": e.stats.Ready.Load(), "sessions": e.stats.Sessions.Load(), "streams": e.stats.Streams.Load(), "rejected": e.stats.Rejected.Load(), "bytes": e.stats.Bytes.Load(), "hybrid_ready": e.stats.HybridReady.Load(), "hybrid_fallbacks": e.stats.HybridFallbacks.Load(), "channel": "ir_spoof"})
 	})
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 4096}
 	e.track(server)
@@ -907,6 +909,7 @@ func (e *Engine) setHybridSession(session *hybrid.Session) {
 	e.hybridMu.Lock()
 	old := e.hybridSession
 	e.hybridSession = session
+	e.stats.HybridReady.Store(session != nil)
 	e.hybridMu.Unlock()
 	if old != nil && old != session {
 		_ = old.Close()
@@ -917,6 +920,7 @@ func (e *Engine) clearHybridSession(session *hybrid.Session) {
 	e.hybridMu.Lock()
 	if e.hybridSession == session {
 		e.hybridSession = nil
+		e.stats.HybridReady.Store(false)
 	}
 	e.hybridMu.Unlock()
 }
@@ -1197,6 +1201,7 @@ func (e *Engine) activateHybridFallback(flow *hybridServerFlow, target string) e
 	flow.fallback = conn
 	flow.session = nil
 	flow.mode = "tcp"
+	e.stats.HybridFallbacks.Add(1)
 	e.launch(func() {
 		defer e.release(conn)
 		for {
