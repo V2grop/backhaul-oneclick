@@ -34,6 +34,7 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringI
     fast = tune('2', '64', 'yes')
     assert fast['tuning']['max_connections'] == 32768 and fast['security'] == original['security']
     assert fast['transport']['adaptive_pool'] == False and mgr.status()[0]['active']
+    assert tune('4') == original
     social = tune('3', '64', 'yes')
     assert social['tuning']['max_connections'] == 32768
     assert social['mux'] == fast['mux'] and social['transport'] == fast['transport']
