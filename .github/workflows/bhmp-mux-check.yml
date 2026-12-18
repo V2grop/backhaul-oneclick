@@ -2,7 +2,7 @@ name: BHMP MUX loopback tests
 on:
   push:
     branches: [codex/multiprotocol-core-xwsmux-xtcpmux]
-    paths: ['bhmp-easy.py', 'tests/mux_loopback.py', '.github/workflows/bhmp-mux-check.yml']
+    paths: ['bhmp-easy.py', 'tests/mux_loopback.py', 'tests/xtcpmux_manual.py', '.github/workflows/bhmp-mux-check.yml']
 permissions:
   contents: read
 jobs:
@@ -23,6 +23,7 @@ jobs:
           chmod 700 backhaul-linux-amd64
           ulimit -Sn "$(ulimit -Hn)"
           echo "FD limit: $(ulimit -Sn)"
+          python3 -I tests/xtcpmux_manual.py
           python3 -I tests/mux_loopback.py ./backhaul-linux-amd64
           if [ "$(ulimit -Sn)" -ge 61000 ] && [ "$(awk '/MemAvailable/ {print $2}' /proc/meminfo)" -gt 7200000 ]; then
             cpu_pair=$(python3 -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')
