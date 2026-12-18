@@ -1,31 +1,50 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-EXPECTED="b0e3173ee4b8d63663df4e74274fcbf5ef2c7a1daeb74dd5df6fa3bfadbf9761"
+
+SOURCE_SHA256="b0e3173ee4b8d63663df4e74274fcbf5ef2c7a1daeb74dd5df6fa3bfadbf9761"
 ARCHIVE="${1:-}"
+BIN="${2:-}"
+SUMS="${3:-}"
+
 fail(){ printf '\033[1;31m[ERROR]\033[0m %s\n' "$*" >&2; exit 1; }
 info(){ printf '\033[1;36m[INFO]\033[0m %s\n' "$*"; }
+ok(){ printf '\033[1;32m[ OK ]\033[0m %s\n' "$*"; }
+
 [[ ${EUID:-$(id -u)} -eq 0 ]] || fail "Run as root."
-[[ -f "$ARCHIVE" ]] || fail "Source ZIP not found."
-for c in sha256sum unzip go python3 systemctl install file; do command -v "$c" >/dev/null 2>&1 || fail "ابزار لازم پیدا نشد: $c"; done
+[[ -f "$ARCHIVE" && -f "$BIN" && -f "$SUMS" ]] || fail "Source archive, prebuilt binary and checksum file are required."
+for c in sha256sum unzip python3 systemctl install file awk; do command -v "$c" >/dev/null 2>&1 || fail "Missing dependency: $c"; done
 [[ -d /run/systemd/system ]] || fail "systemd is required."
 python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3,11) else 1)' || fail "Python 3.11 or newer is required."
-GO_VERSION="$(go version | awk '{print $3}' | sed 's/^go//')"
-python3 - "$GO_VERSION" <<'PY'
-import re,sys
-m=re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?",sys.argv[1])
-if not m or tuple(int(x or 0) for x in m.groups()) < (1,26,0):
-    raise SystemExit("Go 1.26.0+ required; found "+sys.argv[1])
-PY
+
 MACHINE="$(uname -m)"
-case "$MACHINE" in x86_64|amd64) GOARCH=amd64 ;; aarch64|arm64) GOARCH=arm64 ;; *) fail "Unsupported architecture: $MACHINE" ;; esac
-ACTUAL="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
-[[ "$ACTUAL" == "$EXPECTED" ]] || fail "Source ZIP SHA-256 mismatch."
+case "$MACHINE" in
+  x86_64|amd64) GOARCH="amd64"; ASSET="backhaul-linux-amd64"; EXPECTED_MACHINE="x86-64" ;;
+  aarch64|arm64) GOARCH="arm64"; ASSET="backhaul-linux-arm64"; EXPECTED_MACHINE="aarch64" ;;
+  *) fail "Unsupported architecture: $MACHINE" ;;
+esac
+
+ACTUAL_SOURCE="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
+[[ "$ACTUAL_SOURCE" == "$SOURCE_SHA256" ]] || fail "Source ZIP SHA-256 mismatch."
+EXPECTED_BIN="$(awk -v name="$ASSET" '$2 == name {print $1}' "$SUMS")"
+[[ "$EXPECTED_BIN" =~ ^[0-9a-f]{64}$ ]] || fail "No valid checksum entry for $ASSET."
+ACTUAL_BIN="$(sha256sum "$BIN" | awk '{print $1}')"
+[[ "$ACTUAL_BIN" == "$EXPECTED_BIN" ]] || fail "Prebuilt binary SHA-256 mismatch."
+
+FILE_DESC="$(file -b "$BIN")"
+[[ "$FILE_DESC" == *"ELF"* ]] || fail "Downloaded binary is not an ELF executable."
+if [[ "$GOARCH" == amd64 ]]; then
+  [[ "$FILE_DESC" == *"x86-64"* ]] || fail "Binary architecture does not match this server."
+else
+  [[ "$FILE_DESC" == *"ARM aarch64"* || "$FILE_DESC" == *"aarch64"* ]] || fail "Binary architecture does not match this server."
+fi
+
 ROOT="/opt/backhaul-multiprotocol-0.2.0-preview"
 [[ ! -e "$ROOT" && ! -e /opt/backhaul-multiprotocol-current ]] || fail "Install path already exists; refusing to overwrite."
+
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 python3 - "$ARCHIVE" <<'PY'
-import sys,zipfile
+import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as z:
     for item in z.infolist():
         name=item.filename
@@ -35,24 +54,18 @@ with zipfile.ZipFile(sys.argv[1]) as z:
 PY
 unzip -q "$ARCHIVE" -d "$TMP"
 SRC="$TMP/backhaul-multiprotocol-core-v0.2.0-preview"
-[[ -f "$SRC/go.mod" && -f "$SRC/vendor/modules.txt" && -f "$SRC/cmd/backhaul/main.go" ]] || fail "Invalid source archive layout."
-info "Running Go tests..."
-(
- cd "$SRC"
- export GOTOOLCHAIN=local GOTELEMETRY=off GOPROXY=off GOSUMDB=off
- go test -mod=vendor ./...
- python3 scripts/test-manager.py
- info "Building Linux/$GOARCH binary..."
- GOARCH="$GOARCH" sh scripts/build.sh
-)
-BIN="$SRC/build/backhaul"
-[[ -s "$BIN" ]] || fail "Binary build failed."
-file "$BIN" | grep -q ELF || fail "Build output is not a valid ELF binary."
-DIGEST="$(sha256sum "$BIN" | awk '{print $1}')"
-info "Installing core and launching the upstream manager..."
-python3 "$SRC/scripts/backhaul-manager.py" install --binary "$BIN" --sha256 "$DIGEST"
+[[ -f "$SRC/go.mod" && -f "$SRC/vendor/modules.txt" && -f "$SRC/cmd/backhaul/main.go" && -f "$SRC/scripts/backhaul-manager.py" ]] || fail "Invalid source archive layout."
+
+info "Running manager safety tests..."
+python3 "$SRC/scripts/test-manager.py"
+info "Installing verified Linux/$GOARCH core and the original source manager..."
+BIN_SHA256="$ACTUAL_BIN"
+python3 "$SRC/scripts/backhaul-manager.py" install --binary "$BIN" --sha256 "$BIN_SHA256"
+
 mkdir -p "$ROOT"
 cp -a "$SRC" "$ROOT/source"
+install -m 0755 "$BIN" "$ROOT/backhaul"
 ln -sfn "$ROOT/source" /opt/backhaul-multiprotocol-current
-printf '\n\033[1;32m[ OK ] Multi-Protocol Core نصب شد.\033[0m\n'
+ok "Multi-Protocol Core installed."
+printf '\n'
 exec /usr/local/bin/backhaul-manager menu
