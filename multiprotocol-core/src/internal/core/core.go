@@ -677,16 +677,51 @@ func (e *Engine) bufferSize() int {
 		return 32 << 10
 	}
 }
+func copyDuplex(dst, src net.Conn, buffer []byte) (int64, error) {
+	var total int64
+	for {
+		n, readErr := src.Read(buffer)
+		if n > 0 {
+			p := buffer[:n]
+			for len(p) > 0 {
+				written, writeErr := dst.Write(p)
+				if written > 0 {
+					total += int64(written)
+					p = p[written:]
+				}
+				if writeErr != nil {
+					return total, writeErr
+				}
+				if written == 0 {
+					return total, io.ErrShortWrite
+				}
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return total, nil
+			}
+			return total, readErr
+		}
+	}
+}
+
 func (e *Engine) duplex(a, b net.Conn) {
 	finished := make(chan struct{}, 2)
 	copyTo := func(dst, src net.Conn) {
 		buffer := e.copyPool.Get().([]byte)
 		defer e.copyPool.Put(buffer)
-		n, _ := io.CopyBuffer(dst, src, buffer)
+		n, copyErr := copyDuplex(dst, src, buffer)
 		if n > 0 {
 			e.stats.Bytes.Add(uint64(n))
 		}
-		halfClose(dst)
+		if copyErr != nil {
+			e.stats.Rejected.Add(1)
+			_ = dst.Close()
+			_ = src.Close()
+		} else {
+			halfClose(dst)
+		}
 		finished <- struct{}{}
 	}
 	go copyTo(a, b)
