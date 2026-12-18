@@ -56,15 +56,20 @@ func TestAuthenticatedQUICDatagramAndFlowControl(t *testing.T) {
 		t.Fatalf("unexpected datagram: id=%d payload=%q", id, payload)
 	}
 
-	if err := server.OpenFlow(ctx, 19, "127.0.0.1:5353"); err != nil {
-		t.Fatal(err)
-	}
+	openDone := make(chan error, 1)
+	go func() { openDone <- server.OpenFlow(ctx, 19, "127.0.0.1:5353") }()
 	flow, err := client.AcceptFlow(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if flow.ID != 19 || flow.Target != "127.0.0.1:5353" {
 		t.Fatalf("unexpected flow control: %+v", flow)
+	}
+	if err := flow.Ack(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-openDone; err != nil {
+		t.Fatal(err)
 	}
 	large := make([]byte, 4096)
 	for i := range large {
