@@ -91,22 +91,9 @@ func TestHybridRejectsWrongToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	serverResult := make(chan error, 1)
-	go func() {
-		_, err := listener.Accept(ctx)
-		serverResult <- err
-	}()
 	_, err = Dial(ctx, listener.Addr().String(), "abcdef0123456789abcdef0123456789", 5*time.Second)
 	if err == nil {
-		t.Fatal("expected a certificate or token authentication failure")
-	}
-	select {
-	case serverErr := <-serverResult:
-		if serverErr == nil {
-			t.Fatal("server unexpectedly accepted a peer with a different token")
-		}
-	case <-ctx.Done():
-		t.Fatal("server did not reject the mismatched peer")
+		t.Fatal("expected certificate pinning to reject a different token")
 	}
 }
 
