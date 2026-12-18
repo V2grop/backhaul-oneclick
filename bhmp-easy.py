@@ -1605,6 +1605,126 @@ def mux_monitor(manager):
         print("Session counters unavailable. Apply a profile to enable loopback health.")
 
 
+# Only classified event descriptions reach the terminal. The source journal can
+# contain secrets or terminal escapes; never echo raw messages or command output.
+EVENTS = [
+    (r"oom-kill|out of memory|oom killer|killed by the oom", "OOM", "Memory exhaustion reported. Check RAM and cgroup limits."),
+    (r"too many open files", "FD", "File descriptor limit reached. Check menu 12."),
+    (r"cannot assign requested address", "ADDRESS", "Source address unavailable or local port range exhausted."),
+    (r"address already in use", "BUSY", "Port already in use. Check other listeners."),
+    (r"forwarding listener could not start", "FORWARD", "Forwarded port failed to bind. Check port and address."),
+    (r"carrier listener could not start", "LISTENER", "Tunnel listener failed. Check bind address and port."),
+    (r"loopback health listener could not start", "HEALTH", "Local health port could not bind."),
+    (r"configuration invalid", "CONFIG", "Core rejected the configuration."),
+    (r"permission denied|status=203/exec", "ACCESS", "Check executable and file permissions."),
+    (r"no such host|name resolution", "DNS", "Host name resolution failed."),
+    (r"no route to host|network is unreachable", "ROUTE", "Host or network unreachable."),
+    (r"connection refused", "REFUSED", "TCP connection refused. Check the destination listener."),
+    (r"timed out|deadline exceeded|i/o timeout", "TIMEOUT", "Timeout reported. Check peer, network and load."),
+    (r"connection reset|broken pipe", "RESET", "Connection closed unexpectedly. Check both ends."),
+    (r"certificate|tls handshake", "TLS", "TLS error. Check host name, certificate and time."),
+    (r"authentication failed|invalid token", "AUTH", "Authentication failed. Verify both ends."),
+    (r"start request repeated too quickly", "LIMIT", "Restart rate limit reached. Inspect earlier failures."),
+    (r"status=9/kill|signal=kill", "SIGKILL", "Killed externally. This alone does not establish OOM."),
+    (r"main process exited|failed with result|failed to start", "EXIT", "Service exited or failed."),
+    (r"scheduled restart", "RETRY", "Service manager scheduled a restart."),
+    (r"stopped |stopping |deactivated successfully", "STOP", "Service stopped; may be intentional."),
+    (r"started |ready; local configuration only", "START", "Process started; not proof of a connection."),
+]
+
+
+def classify_event(message):
+    for pattern, code, explanation in EVENTS:
+        if re.search(pattern, message[:2048], re.I):
+            return code, explanation
+    return None
+
+
+def journal_snapshot(manager, name):
+    if manager.openrc() or manager.root:
+        print("No systemd journal for this service. Live counters only.")
+        return
+    unit = manager.service_path(name).name
+    try:
+        props = manager.command(["systemctl", "show", unit, "-p", "Result", "-p", "NRestarts",
+                                 "-p", "ExecMainStatus", "-p", "SubState"], timeout=3)
+        for line in props.stdout.splitlines():
+            if re.fullmatch(r"(Result|NRestarts|ExecMainStatus|SubState)=[a-zA-Z0-9_-]{1,40}", line):
+                print(line)
+    except (OSError, ManagerError, subprocess.SubprocessError):
+        print("Service metadata unavailable.")
+    try:
+        output = manager.command(["journalctl","--no-pager","--quiet","-u",unit,
+                                  "--since","24 hours ago","-n","80","-o","json",
+                                  "--output-fields=MESSAGE,__REALTIME_TIMESTAMP"],timeout=4)
+    except (OSError, ManagerError, subprocess.SubprocessError):
+        print("Journal unavailable or timed out. No logging settings changed.")
+        return
+    events = []
+    for row in output.stdout.splitlines()[-80:]:
+        try:
+            data = json.loads(row)
+            stamp = time.strftime("%m-%d %H:%M:%S",time.localtime(int(data["__REALTIME_TIMESTAMP"])/1e6))
+            message = data["MESSAGE"]
+            event = classify_event(message) if isinstance(message,str) else None
+            if event:
+                events.append((stamp,*event))
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            continue
+    print("Recent service events | host local time | last 24h, up to 80 records")
+    for stamp,code,explanation in events[-12:]:
+        print(f"  {stamp}  {code:<9} {explanation}")
+    specific = [e for e in events if e[1] not in ("EXIT","RETRY","STOP","START","LIMIT")]
+    if specific:
+        print("Last specific event (historical, not necessarily current):", *specific[-1])
+    else:
+        print("No specific failure recorded. An exact past cause is unknown.")
+
+
+def incident_menu(manager):
+    name = _select_tunnel(manager)
+    if not name:
+        return
+    cfg = read_config(manager.config_path(name))
+    print(f"\n{name} | {cfg['transport']['type']} | read-only")
+    journal_snapshot(manager,name)
+    if not manager.service("is-active", name):
+        print("NOW: service stopped. Check service events above.")
+        return
+    if manager.root or cfg["transport"]["type"] == "tun" or not cfg.get("tun",{}).get("health_port"):
+        print("No MUX session counters available for this tunnel.")
+        return
+    try:
+        first = manager.health(name)
+        time.sleep(1)
+        second = manager.health(name)
+        if any(s.get("channel") != "ir_spoof" for s in (first,second)):
+            raise ValueError()
+        sessions = int(second["sessions"])
+        streams = int(second["streams"])
+        rejected = int(second["rejected"])
+        delta = rejected-int(first["rejected"])
+        print(f"NOW: sessions={sessions} streams={streams} rejected_total={rejected} change={delta:+d}")
+        if not second.get("ready"):
+            print("Core not ready.")
+        elif sessions:
+            print("Peer authenticated. If traffic fails, check the forwarded service on the client (5).")
+            if "mux" in cfg:
+                maximum = min(sessions*cfg["mux"]["mux_concurrency"],cfg["tuning"].get("max_connections",4096))
+                if streams >= 0.85*maximum:
+                    print("Possible stream saturation. Check menu 12 on both hosts.")
+        else:
+            print("No authenticated session. Check the peer service, address, port and reachability.")
+        if delta > 0:
+            print("New rejections: possible handshake mismatch or capacity limit. Compare transport, token and load.")
+        elif delta < 0:
+            print("Counters reset during this check. Inspect restart history.")
+        if int(first["sessions"]) > sessions:
+            print("Session count decreased. Check peer logs and adaptive pool settings.")
+    except (OSError,ManagerError,KeyError,ValueError,TypeError):
+        print("Local health endpoint unavailable. Peer status unknown.")
+
+
 def wizard(manager: Manager) -> None:
     print(f"BHMP EASY 4 - ISOLATED BACKHAUL MANAGER - {CHANNEL}")
     print("Independent multi-protocol core")
@@ -1621,8 +1741,9 @@ def wizard(manager: Manager) -> None:
         print("10) Show existing Iran server token")
         print("11) MUX settings: Game / Fast / pool size / restore")
         print("12) MUX monitor: CPU / RAM / sessions / limits")
+        print("13) Connection logs and disconnect diagnostics")
         print("0) Exit")
-        choice = prompt("Select [0-12]", "0")
+        choice = prompt("Select [0-13]", "0")
         try:
             if choice == "0":
                 return
@@ -1640,6 +1761,8 @@ def wizard(manager: Manager) -> None:
                 quick_client(manager)
             elif choice == "11":
                 mux_menu(manager)
+            elif choice == "13":
+                incident_menu(manager)
             elif choice == "12":
                 mux_monitor(manager)
             elif choice == "10":
