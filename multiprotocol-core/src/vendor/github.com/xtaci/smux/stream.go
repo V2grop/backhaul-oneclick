@@ -202,7 +202,6 @@ func (s *stream) ID() uint32 {
 
 // Read reads data from the stream into the provided buffer.
 func (s *stream) Read(b []byte) (n int, err error) {
-	defer s.tryHalfCloseCleanup()
 	if s.sess.config.Version == 2 {
 		for {
 			n, err = s.tryReadV2(b)
@@ -308,6 +307,25 @@ func (s *stream) tryReadV2(b []byte) (n int, err error) {
 	}
 }
 
+// writeFull handles legal short writes from net.Conn implementations.
+func writeFull(w io.Writer, p []byte) (int, error) {
+	total := 0
+	for len(p) > 0 {
+		n, err := w.Write(p)
+		if n > 0 {
+			total += n
+			p = p[n:]
+		}
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, io.ErrShortWrite
+		}
+	}
+	return total, nil
+}
+
 // WriteTo implements io.WriteTo
 // WriteTo writes data to w until there's no more data to write or when an error occurs.
 // The return value n is the number of bytes written. Any error encountered during the write is also returned.
@@ -315,14 +333,6 @@ func (s *stream) tryReadV2(b []byte) (n int, err error) {
 // If the underlying stream is a v2 stream, it will send window update to peer when necessary.
 // If the underlying stream is a v1 stream, it will not send window update to peer.
 func (s *stream) WriteTo(w io.Writer) (n int64, err error) {
-	defer func() {
-		s.tryHalfCloseCleanup()
-		// ir_spoof: io.Copy delegates directly to WriterTo. A fully drained
-		// stream's EOF is successful completion, rather than a copy failure.
-		if err == io.EOF {
-			err = nil
-		}
-	}()
 	switch s.sess.config.Version {
 	case 2:
 		return s.writeToV2(w)
@@ -346,7 +356,7 @@ func (s *stream) writeToV1(w io.Writer) (n int64, err error) {
 
 		// write the buffer to w
 		if buf != nil {
-			nw, ew := w.Write(buf)
+			nw, ew := writeFull(w, buf)
 			// NOTE: WriteTo is a reader, so we need to return tokens here
 			s.sess.returnTokens(len(buf))
 			defaultAllocator.Put(head)
@@ -393,7 +403,7 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 
 		// same as v1, write the buffer to w
 		if buf != nil {
-			nw, ew := w.Write(buf)
+			nw, ew := writeFull(w, buf)
 			// NOTE: WriteTo is a reader, so we need to return tokens here
 			s.sess.returnTokens(len(buf))
 			defaultAllocator.Put(head)
@@ -832,16 +842,6 @@ func (s *stream) tryHalfCloseCleanup() {
 	select {
 	case <-s.chWriteClosed:
 	default:
-		return
-	}
-
-	// Local fix by ir_spoof: FIN follows data on the wire, but the application
-	// may not have read that data yet. Retain it until Read/WriteTo drains it;
-	// streamClosed recycles queued buffers and would otherwise discard replies.
-	s.bufferLock.Lock()
-	buffered := s.bufferRing.len() != 0
-	s.bufferLock.Unlock()
-	if buffered {
 		return
 	}
 

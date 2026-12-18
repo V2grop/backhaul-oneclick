@@ -629,6 +629,7 @@ EVENT_LOOP:
 				binary.LittleEndian.PutUint16(buf[2:], uint16(len(request.frame.data)))
 				binary.LittleEndian.PutUint32(buf[4:], request.frame.sid)
 
+				expectedFrameBytes := headerSize + len(request.frame.data)
 				// support for scatter-gather I/O
 				if len(vec) > 0 {
 					vec[0] = buf[:headerSize]
@@ -639,6 +640,9 @@ EVENT_LOOP:
 					n, err = s.conn.Write(buf[:headerSize+len(request.frame.data)])
 				}
 
+				if err == nil && n != expectedFrameBytes {
+					err = io.ErrShortWrite
+				}
 				n -= headerSize
 				if n < 0 {
 					n = 0
