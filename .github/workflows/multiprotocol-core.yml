@@ -17,15 +17,25 @@ permissions:
 
 jobs:
   go-tests:
-    if: ${{ hashFiles('multiprotocol-core/go.mod') != '' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check imported source
+        id: source
+        run: |
+          if [ -f multiprotocol-core/go.mod ] && [ -f multiprotocol-core/vendor/modules.txt ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "Source archive has not been imported yet; skipping Go tests."
+          fi
       - uses: actions/setup-go@v5
+        if: steps.source.outputs.present == 'true'
         with:
           go-version: '1.26.x'
           cache-dependency-path: multiprotocol-core/go.sum
       - name: Unit and integration tests
+        if: steps.source.outputs.present == 'true'
         working-directory: multiprotocol-core
         env:
           GOTOOLCHAIN: local
@@ -33,6 +43,7 @@ jobs:
           GOSUMDB: off
         run: go test -mod=vendor ./...
       - name: Race tests
+        if: steps.source.outputs.present == 'true'
         working-directory: multiprotocol-core
         env:
           GOTOOLCHAIN: local
@@ -40,5 +51,6 @@ jobs:
           GOSUMDB: off
         run: go test -race -mod=vendor ./...
       - name: Manager tests
+        if: steps.source.outputs.present == 'true'
         working-directory: multiprotocol-core
         run: python3 scripts/test-manager.py
