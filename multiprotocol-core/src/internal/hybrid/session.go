@@ -327,10 +327,17 @@ func (s *Session) Close() error {
 // DATAGRAM; larger UDP payloads use a dedicated reliable QUIC stream so they
 // are not fragmented at the application layer or silently truncated.
 func (s *Session) Send(flowID uint64, payload []byte) error {
+	return s.SendWithDatagramLimit(flowID, payload, MaxDatagramPayload)
+}
+
+func (s *Session) SendWithDatagramLimit(flowID uint64, payload []byte, datagramLimit int) error {
 	if flowID == 0 || len(payload) == 0 || len(payload) > 65507 {
 		return errors.New("invalid hybrid UDP datagram")
 	}
-	if len(payload) > MaxDatagramPayload {
+	if datagramLimit < 256 || datagramLimit > MaxDatagramPayload {
+		datagramLimit = MaxDatagramPayload
+	}
+	if len(payload) > datagramLimit {
 		ctx, cancel := context.WithTimeout(s.conn.Context(), 10*time.Second)
 		defer cancel()
 		stream, err := s.conn.OpenStreamSync(ctx)
