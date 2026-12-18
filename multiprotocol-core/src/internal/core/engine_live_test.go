@@ -67,6 +67,15 @@ func liveConfigPair(t *testing.T, transport, backend string, udp bool) (config.C
 	server.Ports.Mapping = []string{addresses[1] + "=" + backend}
 	server.Transport.AcceptUDP = udp
 	client.Dialer.RemoteAddr = addresses[0]
+	if transport == "xtcpmux-hybrid" {
+		fallback := true
+		server.Hybrid.Fallback = &fallback
+		client.Hybrid.Fallback = &fallback
+		server.Hybrid.UDPListenAddr = server.Listener.BindAddr
+		client.Hybrid.UDPPeerAddr = server.Listener.BindAddr
+		server.Hybrid.MaxUDPFlows, client.Hybrid.MaxUDPFlows = 64, 64
+		server.Hybrid.MaxDatagramPayload, client.Hybrid.MaxDatagramPayload = 1100, 1100
+	}
 	fmt.Sscanf(addresses[2], "127.0.0.1:%d", &server.TUN.HealthPort)
 	fmt.Sscanf(addresses[3], "127.0.0.1:%d", &client.TUN.HealthPort)
 	for _, c := range []config.Config{server, client} {
