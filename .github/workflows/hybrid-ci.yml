@@ -40,6 +40,7 @@ jobs:
           export GOTOOLCHAIN=local
           go mod tidy
           go mod vendor
+          python3 scripts/patch-vendor-smux.py
 
       - name: Test Go core
         working-directory: multiprotocol-core/src
