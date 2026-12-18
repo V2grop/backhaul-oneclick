@@ -6,13 +6,14 @@ ARCHIVE="${1:-}"
 BIN="${2:-}"
 SUMS="${3:-}"
 PATCH_FILE="${4:-}"
+MENU_PATCH_FILE="${5:-}"
 
 fail(){ printf '\033[1;31m[ERROR]\033[0m %s\n' "$*" >&2; exit 1; }
 info(){ printf '\033[1;36m[INFO]\033[0m %s\n' "$*"; }
 ok(){ printf '\033[1;32m[ OK ]\033[0m %s\n' "$*"; }
 
 [[ ${EUID:-$(id -u)} -eq 0 ]] || fail "Run as root."
-[[ -f "$ARCHIVE" && -f "$BIN" && -f "$SUMS" && -f "$PATCH_FILE" ]] || fail "Source archive, prebuilt binary, checksums and verified source patch are required."
+[[ -f "$ARCHIVE" && -f "$BIN" && -f "$SUMS" && -f "$PATCH_FILE" && -f "$MENU_PATCH_FILE" ]] || fail "Source archive, prebuilt binary, checksums and verified patches are required."
 for c in sha256sum unzip python3 systemctl install file awk; do command -v "$c" >/dev/null 2>&1 || fail "Missing dependency: $c"; done
 [[ -d /run/systemd/system ]] || fail "systemd is required."
 python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3,11) else 1)' || fail "Python 3.11 or newer is required."
@@ -56,6 +57,8 @@ PY
 unzip -q "$ARCHIVE" -d "$TMP"
 SRC="$TMP/backhaul-multiprotocol-core-v0.2.0-preview"
 install -m 0644 "$PATCH_FILE" "$SRC/internal/core/retry.go"
+python3 "$MENU_PATCH_FILE" "$SRC/scripts/backhaul-manager.py"
+python3 -m py_compile "$SRC/scripts/backhaul-manager.py"
 [[ -f "$SRC/go.mod" && -f "$SRC/vendor/modules.txt" && -f "$SRC/cmd/backhaul/main.go" && -f "$SRC/scripts/backhaul-manager.py" ]] || fail "Invalid source archive layout."
 
 info "Running manager safety tests..."
