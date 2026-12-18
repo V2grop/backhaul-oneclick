@@ -55,4 +55,4 @@ mkdir -p "$ROOT"
 cp -a "$SRC" "$ROOT/source"
 ln -sfn "$ROOT/source" /opt/backhaul-multiprotocol-current
 printf '\n\033[1;32m[ OK ] Multi-Protocol Core نصب شد.\033[0m\n'
-exec /usr/local/bin/backhaul-manager
+exec /usr/local/bin/backhaul-manager menu
