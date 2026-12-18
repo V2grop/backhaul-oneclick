@@ -73,7 +73,11 @@ PY
   GO_TAR="${GO_META[1]}"
   GO_SHA="${GO_META[2]}"
   info "Installing Go ${GO_VERSION} for ${GO_ARCH}..."
-  curl -fL --retry 3 --connect-timeout 15 "https://go.dev/dl/${GO_TAR}" -o "$TMP_GO/$GO_TAR"
+  if ! curl -fL --retry 3 --connect-timeout 15 "https://dl.google.com/go/${GO_TAR}" -o "$TMP_GO/$GO_TAR"; then
+    rm -f "$TMP_GO/$GO_TAR"
+    info "Direct download failed; retrying through go.dev..."
+    curl -fL --retry 3 --connect-timeout 15 "https://go.dev/dl/${GO_TAR}" -o "$TMP_GO/$GO_TAR" || fail "Could not download official Go archive from either endpoint."
+  fi
   printf '%s  %s\n' "$GO_SHA" "$TMP_GO/$GO_TAR" | sha256sum -c - || fail "Go archive SHA-256 verification failed."
   mkdir -p "/opt/go${GO_VERSION}"
   tar -C "/opt/go${GO_VERSION}" --strip-components=1 -xzf "$TMP_GO/$GO_TAR"
