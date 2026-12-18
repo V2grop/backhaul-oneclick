@@ -1149,7 +1149,7 @@ func (e *Engine) openHybridClientFlow(session *hybrid.Session, request hybrid.Fl
 				return
 			}
 			flow.last.Store(time.Now().UnixNano())
-			if sendErr := session.Send(request.ID, buffer[:n]); sendErr != nil {
+			if sendErr := session.SendWithDatagramLimit(request.ID, buffer[:n], e.cfg.Hybrid.MaxDatagramPayload); sendErr != nil {
 				e.stats.Rejected.Add(1)
 				return
 			}
@@ -1306,7 +1306,7 @@ func (e *Engine) startHybridUDP(mapping Mapping) error {
 			}
 			if flow.mode == "quic" {
 				session := flow.session
-				err = session.Send(flow.id, buffer[:n])
+				err = session.SendWithDatagramLimit(flow.id, buffer[:n], e.cfg.Hybrid.MaxDatagramPayload)
 				if err != nil && session.Context().Err() != nil && e.hybridFallbackEnabled() {
 					if fallbackErr := e.activateHybridFallback(flow, mapping.Target); fallbackErr == nil {
 						err = wire.WriteFrame(flow.fallback, buffer[:n])
