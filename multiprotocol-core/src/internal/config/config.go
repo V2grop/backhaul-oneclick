@@ -192,7 +192,7 @@ func (c *Config) Defaults() {
 		c.Transport.NoDelay = &noDelay
 	}
 	if c.Transport.AdaptivePool == nil {
-		adaptive := c.Transport.Type == "xwsmux" || c.Transport.Type == "xtcpmux"
+		adaptive := c.Transport.Type == "xwsmux" || c.Transport.Type == "xtcpmux" || c.Transport.Type == "xtcpmux-hybrid"
 		c.Transport.AdaptivePool = &adaptive
 	}
 	if c.Transport.KeepalivePeriod == 0 {
@@ -241,7 +241,7 @@ func (c *Config) Defaults() {
 		c.Mux.StreamBuffer = 2097152
 		// A 1 MiB per-stream ceiling lowers worst-case memory under many concurrent
 		// XWSMUX/XTCPMUX streams while retaining a large enough window for bulk TCP.
-		if c.Transport.Type == "xwsmux" || c.Transport.Type == "xtcpmux" {
+		if c.Transport.Type == "xwsmux" || c.Transport.Type == "xtcpmux" || c.Transport.Type == "xtcpmux-hybrid" {
 			c.Mux.StreamBuffer = 1048576
 		}
 	}
