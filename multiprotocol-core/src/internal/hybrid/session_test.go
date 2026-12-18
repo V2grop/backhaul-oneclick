@@ -66,6 +66,20 @@ func TestAuthenticatedQUICDatagramAndFlowControl(t *testing.T) {
 	if flow.ID != 19 || flow.Target != "127.0.0.1:5353" {
 		t.Fatalf("unexpected flow control: %+v", flow)
 	}
+	large := make([]byte, 4096)
+	for i := range large {
+		large[i] = byte(i % 251)
+	}
+	if err := client.Send(19, large); err != nil {
+		t.Fatal(err)
+	}
+	message, err := server.AcceptMessage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if message.FlowID != 19 || len(message.Payload) != len(large) || string(message.Payload) != string(large) {
+		t.Fatalf("large datagram was not preserved: flow=%d bytes=%d", message.FlowID, len(message.Payload))
+	}
 }
 
 func TestHybridRejectsWrongToken(t *testing.T) {
@@ -79,7 +93,7 @@ func TestHybridRejectsWrongToken(t *testing.T) {
 	defer listener.Close()
 	serverResult := make(chan error, 1)
 	go func() {
-		_, err := Accept(ctx, listener, token)
+		_, err := listener.Accept(ctx)
 		serverResult <- err
 	}()
 	_, err = Dial(ctx, listener.Addr().String(), "abcdef0123456789abcdef0123456789", 5*time.Second)
