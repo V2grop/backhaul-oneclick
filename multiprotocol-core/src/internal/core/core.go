@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"backhaul.local/ir_spoof/internal/config"
+	"backhaul.local/ir_spoof/internal/hybrid"
 	"backhaul.local/ir_spoof/internal/ipx"
 	carrier "backhaul.local/ir_spoof/internal/transport"
 	"backhaul.local/ir_spoof/internal/tun"
@@ -50,6 +51,13 @@ type Engine struct {
 	stats       Stats
 	tunPump     *tunPacketPump
 	copyPool    sync.Pool
+
+	hybridMu          sync.RWMutex
+	hybridSession     *hybrid.Session
+	hybridFlowsMu     sync.Mutex
+	hybridServerFlows map[uint64]*hybridServerFlow
+	hybridClientFlows map[uint64]*hybridClientFlow
+	hybridFlowID      atomic.Uint64
 }
 type poolCancel struct {
 	index  int
@@ -67,6 +75,23 @@ type command struct {
 	Target string `json:"target,omitempty"`
 	Source string `json:"source,omitempty"`
 	Proxy  bool   `json:"proxy,omitempty"`
+}
+
+type hybridServerFlow struct {
+	id       uint64
+	listener *net.UDPConn
+	source   *net.UDPAddr
+	session  *hybrid.Session
+	fallback net.Conn
+	mode     string
+	last     atomic.Int64
+	mu       sync.Mutex
+}
+
+type hybridClientFlow struct {
+	conn    *net.UDPConn
+	session *hybrid.Session
+	last    atomic.Int64
 }
 type countedConn struct {
 	net.Conn
@@ -97,7 +122,7 @@ func Run(ctx context.Context, c config.Config) error {
 		runtime.GOMAXPROCS(c.Tuning.Workers)
 	}
 	child, cancel := context.WithCancel(ctx)
-	e := &Engine{cfg: c, ctx: child, cancel: cancel, closers: map[io.Closer]bool{}, notify: make(chan struct{}, 1), slots: make(chan struct{}, c.Tuning.MaxConnections), peerSlots: make(chan struct{}, min(c.Tuning.MaxConnections, 512)), poolCancels: map[string]poolCancel{}}
+	e := &Engine{cfg: c, ctx: child, cancel: cancel, closers: map[io.Closer]bool{}, notify: make(chan struct{}, 1), slots: make(chan struct{}, c.Tuning.MaxConnections), peerSlots: make(chan struct{}, min(c.Tuning.MaxConnections, 512)), poolCancels: map[string]poolCancel{}, hybridServerFlows: map[uint64]*hybridServerFlow{}, hybridClientFlows: map[uint64]*hybridClientFlow{}}
 	e.copyPool.New = func() any { return make([]byte, e.bufferSize()) }
 	defer func() { cancel(); e.closeAll(); e.wg.Wait() }()
 	if err := e.health(); err != nil {
@@ -108,6 +133,15 @@ func Run(ctx context.Context, c config.Config) error {
 	}
 	if c.Transport.Type == "tun" {
 		return e.runTUN()
+	}
+	if c.Transport.Type == "xtcpmux-hybrid" {
+		if c.Server() {
+			if err := e.startHybridServer(); err != nil {
+				return err
+			}
+		} else {
+			e.startHybridClient()
+		}
 	}
 	if c.Server() {
 		if err := e.startCarriers(); err != nil {
@@ -154,7 +188,11 @@ func (e *Engine) signal() {
 }
 func (e *Engine) options(address, local string) carrier.Options {
 	c := e.cfg
-	o := carrier.Options{Kind: c.Transport.Type, LocalAddr: local, EdgeIP: c.Dialer.EdgeIP, SNI: c.TLS.SNI, CertFile: c.TLS.CertFile, KeyFile: c.TLS.KeyFile, CAFile: c.TLS.CAFile, InsecureSkipVerify: c.TLS.InsecureSkipVerify, NoDelay: c.Transport.NoDelay == nil || *c.Transport.NoDelay, DialTimeout: time.Duration(c.Dialer.DialTimeout) * time.Second, KeepAlive: time.Duration(c.Transport.KeepalivePeriod) * time.Second, ReadBuffer: c.Tuning.ReceiveBuffer, WriteBuffer: c.Tuning.SendBuffer, MSS: c.Tuning.MSS}
+	kind := c.Transport.Type
+	if kind == "xtcpmux-hybrid" {
+		kind = "xtcpmux"
+	}
+	o := carrier.Options{Kind: kind, LocalAddr: local, EdgeIP: c.Dialer.EdgeIP, SNI: c.TLS.SNI, CertFile: c.TLS.CertFile, KeyFile: c.TLS.KeyFile, CAFile: c.TLS.CAFile, InsecureSkipVerify: c.TLS.InsecureSkipVerify, NoDelay: c.Transport.NoDelay == nil || *c.Transport.NoDelay, DialTimeout: time.Duration(c.Dialer.DialTimeout) * time.Second, KeepAlive: time.Duration(c.Transport.KeepalivePeriod) * time.Second, ReadBuffer: c.Tuning.ReceiveBuffer, WriteBuffer: c.Tuning.SendBuffer, MSS: c.Tuning.MSS}
 	if c.Server() {
 		o.Listen = address
 	} else {
@@ -740,7 +778,11 @@ func (e *Engine) startForwarders(overTUN bool) error {
 				})
 			}
 		})
-		if e.cfg.Transport.AcceptUDP || overTUN {
+		if e.cfg.Transport.Type == "xtcpmux-hybrid" {
+			if err = e.startHybridUDP(mapping); err != nil {
+				return err
+			}
+		} else if e.cfg.Transport.AcceptUDP || overTUN {
 			if err = e.startUDP(mapping, overTUN); err != nil {
 				return err
 			}
