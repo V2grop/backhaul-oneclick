@@ -201,74 +201,86 @@ func writeAllTest(w io.Writer, payload []byte) error {
 
 func TestEngineLiveHalfCloseWithSinglePeerAndFlowSlot(t *testing.T) {
 	for _, transport := range []string{"tcp", "tcpmux"} {
-		t.Run(transport, func(t *testing.T) {
-			backend, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
+		versions := []int{2}
+		if transport == "tcpmux" {
+			versions = []int{1, 2}
+		}
+		for _, muxVersion := range versions {
+			name := transport
+			if transport == "tcpmux" {
+				name = fmt.Sprintf("%s-v%d", transport, muxVersion)
 			}
-			defer backend.Close()
-			request := bytes.Repeat([]byte("request must finish before response/"), 1700)
-			response := bytes.Repeat([]byte("response-after-request-EOF/"), 3100)
-			if len(response) < 74000 {
-				t.Fatal("fixture response should cross multiple encrypted record boundaries")
-			}
-			served := make(chan error, 1)
-			go func() {
-				conn, err := backend.Accept()
+			t.Run(name, func(t *testing.T) {
+				backend, err := net.Listen("tcp", "127.0.0.1:0")
 				if err != nil {
-					served <- err
-					return
+					t.Fatal(err)
+				}
+				defer backend.Close()
+				request := bytes.Repeat([]byte("request must finish before response/"), 1700)
+				response := bytes.Repeat([]byte("response-after-request-EOF/"), 3100)
+				if len(response) < 74000 {
+					t.Fatal("fixture response should cross multiple encrypted record boundaries")
+				}
+				served := make(chan error, 1)
+				go func() {
+					conn, err := backend.Accept()
+					if err != nil {
+						served <- err
+						return
+					}
+					defer conn.Close()
+					conn.SetDeadline(time.Now().Add(10 * time.Second))
+					got, err := io.ReadAll(conn)
+					if err != nil {
+						served <- err
+						return
+					}
+					if !bytes.Equal(got, request) {
+						served <- fmt.Errorf("backend request changed: %d bytes", len(got))
+						return
+					}
+					// No reply is produced until the backend observes real TCP EOF.
+					served <- writeAllTest(conn, response)
+				}()
+				serverConfig, clientConfig, frontend, health := liveConfigPair(t, transport, backend.Addr().String(), false)
+				serverConfig.Mux.Version = muxVersion
+				clientConfig.Mux.Version = muxVersion
+				ctx, cancel := context.WithCancel(context.Background())
+				server := liveRun(t, ctx, serverConfig)
+				client := liveRun(t, ctx, clientConfig)
+				t.Cleanup(func() { liveStop(t, cancel, client, server) })
+				liveWaitPeers(t, health, server, client)
+				conn, err := net.DialTimeout("tcp", frontend, time.Second)
+				if err != nil {
+					t.Fatal(err)
 				}
 				defer conn.Close()
-				conn.SetDeadline(time.Now().Add(10 * time.Second))
+				conn.SetDeadline(time.Now().Add(6 * time.Second))
+				if writeErr := writeAllTest(conn, request); writeErr != nil {
+					t.Fatalf("request write incomplete: %v", writeErr)
+				}
+				if err = conn.(*net.TCPConn).CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
 				got, err := io.ReadAll(conn)
-				if err != nil {
-					served <- err
-					return
+				if err != nil || !bytes.Equal(got, response) {
+					select {
+					case backendErr := <-served:
+						t.Fatalf("full backend response was lost after request half-close: bytes=%d want=%d readErr=%v backendErr=%v", len(got), len(response), err, backendErr)
+					case <-time.After(100 * time.Millisecond):
+						t.Fatalf("full backend response was lost after request half-close: bytes=%d want=%d readErr=%v (backend result pending)", len(got), len(response), err)
+					}
 				}
-				if !bytes.Equal(got, request) {
-					served <- fmt.Errorf("backend request changed: %d bytes", len(got))
-					return
+				if err := <-served; err != nil {
+					t.Fatal("backend:", err)
 				}
-				// No reply is produced until the backend observes real TCP EOF.
-				served <- writeAllTest(conn, response)
-			}()
-			serverConfig, clientConfig, frontend, health := liveConfigPair(t, transport, backend.Addr().String(), false)
-			ctx, cancel := context.WithCancel(context.Background())
-			server := liveRun(t, ctx, serverConfig)
-			client := liveRun(t, ctx, clientConfig)
-			t.Cleanup(func() { liveStop(t, cancel, client, server) })
-			liveWaitPeers(t, health, server, client)
-			conn, err := net.DialTimeout("tcp", frontend, time.Second)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer conn.Close()
-			conn.SetDeadline(time.Now().Add(6 * time.Second))
-			if writeErr := writeAllTest(conn, request); writeErr != nil {
-				t.Fatalf("request write incomplete: %v", writeErr)
-			}
-			if err = conn.(*net.TCPConn).CloseWrite(); err != nil {
-				t.Fatal(err)
-			}
-			got, err := io.ReadAll(conn)
-			if err != nil || !bytes.Equal(got, response) {
-				select {
-				case backendErr := <-served:
-					t.Fatalf("full backend response was lost after request half-close: bytes=%d want=%d readErr=%v backendErr=%v", len(got), len(response), err, backendErr)
-				case <-time.After(100 * time.Millisecond):
-					t.Fatalf("full backend response was lost after request half-close: bytes=%d want=%d readErr=%v (backend result pending)", len(got), len(response), err)
-				}
-			}
-			if err := <-served; err != nil {
-				t.Fatal("backend:", err)
-			}
-			conn.Close()
-			// Reestablishing the spare peer also proves the single flow slot
-			// was released, and gives cancellation a live idle carrier to join.
-			liveWaitPeers(t, health, server, client)
-			liveStop(t, cancel, client, server)
-		})
+				conn.Close()
+				// Reestablishing the spare peer also proves the single flow slot
+				// was released, and gives cancellation a live idle carrier to join.
+				liveWaitPeers(t, health, server, client)
+				liveStop(t, cancel, client, server)
+			})
+		}
 	}
 }
 
