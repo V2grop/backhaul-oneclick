@@ -40,6 +40,70 @@ if marker not in s:
     raise SystemExit("smux WriteTo marker missing")
 if "func writeFull(" not in s:
     s = s.replace(marker, helper + marker, 1)
+
+# A stream may receive both FINs while unread payload is still buffered. Do not
+# remove it from the session map (which recycles/discards those buffers) until
+# the application has drained the final bytes.
+read_v1 = """	if n > 0 {
+		s.sess.returnTokens(n)
+		return n, nil
+	}"""
+read_v1_fixed = """	if n > 0 {
+		s.sess.returnTokens(n)
+		s.tryHalfCloseCleanup()
+		return n, nil
+	}"""
+if read_v1 not in s:
+    raise SystemExit("smux v1 read completion marker missing")
+s = s.replace(read_v1, read_v1_fixed, 1)
+
+read_v2 = """	if n > 0 {
+		s.sess.returnTokens(n)
+
+		// send window update if necessary
+		if notifyConsumed > 0 {
+			return n, s.sendWindowUpdate(notifyConsumed)
+		}
+		return n, nil
+	}"""
+read_v2_fixed = """	if n > 0 {
+		s.sess.returnTokens(n)
+
+		// send window update if necessary
+		if notifyConsumed > 0 {
+			updateErr := s.sendWindowUpdate(notifyConsumed)
+			s.tryHalfCloseCleanup()
+			return n, updateErr
+		}
+		s.tryHalfCloseCleanup()
+		return n, nil
+	}"""
+if read_v2 not in s:
+    raise SystemExit("smux v2 read completion marker missing")
+s = s.replace(read_v2, read_v2_fixed, 1)
+
+cleanup_old = """	s.dieOnce.Do(func() {
+		close(s.die)
+	})
+	s.sess.streamClosed(s.id)
+}"""
+cleanup_new = """	// FIN is ordered after all payload on the carrier, but the application
+	// may not have consumed every buffered byte yet. Keep the stream registered
+	// until the receive ring is empty; Read invokes this again after draining.
+	s.bufferLock.Lock()
+	empty := s.bufferRing.len() == 0
+	s.bufferLock.Unlock()
+	if !empty {
+		return
+	}
+	s.dieOnce.Do(func() {
+		close(s.die)
+		s.sess.streamClosed(s.id)
+	})
+}"""
+if cleanup_old not in s:
+    raise SystemExit("smux half-close cleanup marker missing")
+s = s.replace(cleanup_old, cleanup_new, 1)
 stream.write_text(s)
 
 s = session.read_text()
