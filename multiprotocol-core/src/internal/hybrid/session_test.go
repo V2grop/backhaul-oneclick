@@ -23,7 +23,7 @@ func TestAuthenticatedQUICDatagramAndFlowControl(t *testing.T) {
 	}
 	serverResult := make(chan accepted, 1)
 	go func() {
-		s, err := Accept(ctx, listener, token)
+		s, err := listener.Accept(ctx)
 		serverResult <- accepted{session: s, err: err}
 	}()
 
