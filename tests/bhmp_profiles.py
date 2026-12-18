@@ -11,8 +11,9 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringI
     core = root / 'test'
     shutil.copyfile('/bin/true', core)
     mgr.install(core, m.digest(core))
-    with patch.object(m, 'prompt', side_effect=['1', '3', '860', '2087']):
-        m._configure_tunnel(mgr)
+    with patch.object(m, 'prompt', side_effect=['2', '3', '1', '127.0.0.1:860']):
+        with patch.object(m, 'paste_token', return_value='test-token'):
+            m._configure_tunnel(mgr)
     n = 'server-860'
     p = mgr.config_path(n)
     original = m.read_config(p)
