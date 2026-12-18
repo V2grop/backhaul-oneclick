@@ -1,0 +1,3 @@
+Run as root after the GitHub Release asset is uploaded:
+
+bash <(curl -fsSL https://raw.githubusercontent.com/V2grop/backhaul-oneclick/codex/multiprotocol-core-xwsmux-xtcpmux/install.sh)
