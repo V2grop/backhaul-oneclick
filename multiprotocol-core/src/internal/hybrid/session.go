@@ -37,14 +37,16 @@ const (
 // used per peer; QUIC handles congestion control, pacing, loss recovery and path
 // validation. Application datagrams remain unreliable and preserve message bounds.
 type Listener struct {
-	inner *quic.Listener
-	token string
+	inner      *quic.Listener
+	packetConn net.PacketConn
+	token      string
 }
 
 type Session struct {
-	conn    *quic.Conn
-	sendMu  sync.Mutex
-	closeMu sync.Once
+	conn       *quic.Conn
+	packetConn net.PacketConn
+	sendMu     sync.Mutex
+	closeMu    sync.Once
 }
 
 type Flow struct {
@@ -143,16 +145,32 @@ func Listen(addr, token string, keepAlive time.Duration) (*Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	inner, err := quic.ListenAddr(addr, tlsConfig, QUICConfig(keepAlive))
+	packetConn, err := net.ListenPacket("udp", addr)
 	if err != nil {
 		return nil, err
 	}
-	return &Listener{inner: inner, token: token}, nil
+	if udpConn, ok := packetConn.(*net.UDPConn); ok {
+		_ = udpConn.SetReadBuffer(4 << 20)
+		_ = udpConn.SetWriteBuffer(4 << 20)
+	}
+	inner, err := quic.Listen(packetConn, tlsConfig, QUICConfig(keepAlive))
+	if err != nil {
+		_ = packetConn.Close()
+		return nil, err
+	}
+	return &Listener{inner: inner, packetConn: packetConn, token: token}, nil
 }
 
 func (l *Listener) Addr() net.Addr { return l.inner.Addr() }
 
-func (l *Listener) Close() error { return l.inner.Close() }
+func (l *Listener) Close() error {
+	err := l.inner.Close()
+	packetErr := l.packetConn.Close()
+	if err != nil {
+		return err
+	}
+	return packetErr
+}
 
 func (l *Listener) Accept(ctx context.Context) (*Session, error) {
 	conn, err := l.inner.Accept(ctx)
@@ -172,13 +190,28 @@ func Dial(ctx context.Context, addr, token string, keepAlive time.Duration) (*Se
 	if err != nil {
 		return nil, err
 	}
-	conn, err := quic.DialAddr(ctx, addr, tlsConfig, QUICConfig(keepAlive))
+	packetConn, err := net.ListenPacket("udp", ":0")
 	if err != nil {
 		return nil, err
 	}
-	session := &Session{conn: conn}
+	if udpConn, ok := packetConn.(*net.UDPConn); ok {
+		_ = udpConn.SetReadBuffer(4 << 20)
+		_ = udpConn.SetWriteBuffer(4 << 20)
+	}
+	remote, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		_ = packetConn.Close()
+		return nil, err
+	}
+	conn, err := quic.Dial(ctx, packetConn, remote, tlsConfig, QUICConfig(keepAlive))
+	if err != nil {
+		_ = packetConn.Close()
+		return nil, err
+	}
+	session := &Session{conn: conn, packetConn: packetConn}
 	if err = session.authenticate(ctx, token, false); err != nil {
 		_ = conn.CloseWithError(1, "hybrid authentication failed")
+		_ = packetConn.Close()
 		return nil, err
 	}
 	return session, nil
@@ -260,7 +293,14 @@ func (s *Session) Context() context.Context { return s.conn.Context() }
 
 func (s *Session) Close() error {
 	var err error
-	s.closeMu.Do(func() { err = s.conn.CloseWithError(0, "hybrid session closed") })
+	s.closeMu.Do(func() {
+		err = s.conn.CloseWithError(0, "hybrid session closed")
+		if s.packetConn != nil {
+			if closeErr := s.packetConn.Close(); err == nil {
+				err = closeErr
+			}
+		}
+	})
 	return err
 }
 
