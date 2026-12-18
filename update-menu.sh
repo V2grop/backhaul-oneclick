@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-MANAGER="/usr/local/bin/backhaul-manager.py"
+MANAGER="/usr/local/bin/backhaul-manager"
 STATE="/var/lib/backhaul-manager/state.json"
 PATCH_URL="https://raw.githubusercontent.com/V2grop/backhaul-oneclick/a92a9491f1c1b452d613cb3c82c77321f6349661/patches/restore-classic-menu.py"
 
