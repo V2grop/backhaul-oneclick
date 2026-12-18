@@ -53,7 +53,7 @@ def _manage_tunnels(manager: Manager) -> None:
         action = prompt("Select action", "0")
         try:
             if action == "0":
-                continue
+                return
             if action == "1":
                 print(json.dumps(manager.status(name), indent=2))
             elif action in ("2", "3", "4"):
