@@ -121,15 +121,8 @@ network_check(){
 install_flow(){
   banner
   [[ -x "$LEGACY_MANAGER" ]] || fetch_manager
-  say "Choose role:"
-  say "  1) Iran / Server"
-  say "  2) Kharej / Client"
-  read -r -p "Selection: " role
-  case "$role" in
-    1) exec bash "$LEGACY_MANAGER" install server ;;
-    2) exec bash "$LEGACY_MANAGER" install client ;;
-    *) warn "Invalid selection." ;;
-  esac
+  info "Opening the interactive installer; it will collect role, ports, and token safely."
+  exec bash "$LEGACY_MANAGER"
 }
 
 update_engine(){
