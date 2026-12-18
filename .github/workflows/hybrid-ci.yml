@@ -46,7 +46,7 @@ jobs:
         working-directory: multiprotocol-core/src
         run: |
           set -euo pipefail
-          export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=1 BHMP_DEBUG_DUPLEX=1
+          export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=1
           go test -mod=vendor ./...
           go test -race -mod=vendor ./...
 
