@@ -63,7 +63,7 @@ python3 -m py_compile "$SRC/scripts/backhaul-manager.py"
 
 info "Running manager safety tests..."
 python3 "$SRC/scripts/test-manager.py"
-info "Installing verified Linux/$GOARCH core and the original source manager..."
+info "Installing verified Linux/$GOARCH core and the classic Backhaul menu..."
 BIN_SHA256="$ACTUAL_BIN"
 python3 "$SRC/scripts/backhaul-manager.py" install --binary "$BIN" --sha256 "$BIN_SHA256"
 
@@ -71,6 +71,6 @@ mkdir -p "$ROOT"
 cp -a "$SRC" "$ROOT/source"
 install -m 0755 "$BIN" "$ROOT/backhaul"
 ln -sfn "$ROOT/source" /opt/backhaul-multiprotocol-current
-ok "Multi-Protocol Core installed."
+ok "Multi-Protocol Core installed with the classic Backhaul menu."
 printf '\n'
 exec /usr/local/bin/backhaul-manager menu
