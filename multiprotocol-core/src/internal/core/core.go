@@ -11,7 +11,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -716,9 +715,6 @@ func (e *Engine) duplex(a, b net.Conn) {
 		buffer := e.copyPool.Get().([]byte)
 		defer e.copyPool.Put(buffer)
 		n, copyErr := copyDuplex(dst, src, buffer)
-		if os.Getenv("BHMP_DEBUG_DUPLEX") == "1" {
-			log.Printf("duplex copy src=%T dst=%T bytes=%d err=%v", src, dst, n, copyErr)
-		}
 		if n > 0 {
 			e.stats.Bytes.Add(uint64(n))
 		}
