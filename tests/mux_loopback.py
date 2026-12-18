@@ -50,7 +50,7 @@ async def run(core, mode, folder):
     backend2 = await asyncio.start_server(echo, HOST, 0)
     destination2 = backend2.sockets[0].getsockname()[1]
     tunnel, frontend, hs, hc, frontend2 = ports()
-    total = 30000 if mode == "fast" and "--capacity" in sys.argv else 512
+    total = 30000 if mode in ("fast", "social") and "--capacity" in sys.argv else 512
     secret = folder / "token"
     api["atomic_bytes"](secret, secrets.token_urlsafe(16).encode(), 0o600)
     pool = api["MUX_PROFILES"][mode][0]
@@ -129,7 +129,7 @@ async def run(core, mode, folder):
 
 async def main():
     with tempfile.TemporaryDirectory() as folder:
-        for mode in (("fast",) if "--capacity" in sys.argv else ("game", "fast")):
+        for mode in (("fast", "social") if "--capacity" in sys.argv else ("game", "fast", "social")):
             await asyncio.wait_for(run(sys.argv[1], mode, Path(folder)), 180)
 
 
