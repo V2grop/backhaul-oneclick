@@ -50,8 +50,8 @@ if ! have_supported_go; then
   curl -fL --retry 3 --connect-timeout 15 "https://go.dev/dl/$GO_TAR" -o "$TMP_GO/$GO_TAR"
   printf '%s  %s\n' "$GO_SHA" "$TMP_GO/$GO_TAR" | sha256sum -c - || fail "بررسی SHA256 ابزار Go ناموفق بود."
   mkdir -p "/opt/go${GO_VERSION}"
-  tar -C /opt -xzf "$TMP_GO/$GO_TAR"
-  export PATH="/usr/local/go/bin:/opt/go${GO_VERSION}/bin:$PATH"
+  tar -C "/opt/go${GO_VERSION}" --strip-components=1 -xzf "$TMP_GO/$GO_TAR"
+  export PATH="/opt/go${GO_VERSION}/bin:/usr/local/go/bin:$PATH"
   ok "Go $(go version) آماده شد."
 else
   ok "Go موجود است: $(go version)"
